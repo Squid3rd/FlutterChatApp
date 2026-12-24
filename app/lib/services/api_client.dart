@@ -1,0 +1,100 @@
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
+
+import '../models.dart';
+
+/// Backend address. Override with `--dart-define=API_URL=http://192.168.1.10:8080`.
+String get apiBaseUrl {
+  const fromEnv = String.fromEnvironment('API_URL');
+  if (fromEnv.isNotEmpty) return fromEnv;
+  // The Android emulator reaches the host machine through 10.0.2.2.
+  if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+    return 'http://10.0.2.2:8088';
+  }
+  return 'http://localhost:8088';
+}
+
+class ApiException implements Exception {
+  ApiException(this.message, [this.statusCode]);
+  final String message;
+  final int? statusCode;
+  @override
+  String toString() => message;
+}
+
+class ApiClient {
+  final _http = http.Client();
+  String? token;
+
+  Uri _uri(String path, [Map<String, String>? query]) => Uri.parse('$apiBaseUrl$path').replace(queryParameters: query);
+
+  Map<String, String> get _headers => {
+    'Content-Type': 'application/json',
+    if (token != null) 'Authorization': 'Bearer $token',
+  };
+
+  Future<dynamic> _send(Future<http.Response> Function() call) async {
+    final http.Response res;
+    try {
+      res = await call().timeout(const Duration(seconds: 15));
+    } catch (_) {
+      throw ApiException('เชื่อมต่อเซิร์ฟเวอร์ไม่ได้ ลองใหม่อีกครั้ง');
+    }
+    final body = res.body.isEmpty ? null : jsonDecode(utf8.decode(res.bodyBytes));
+    if (res.statusCode >= 400) {
+      final msg = body is Map && body['error'] is String
+          ? body['error'] as String
+          : 'เกิดข้อผิดพลาด (${res.statusCode})';
+      throw ApiException(msg, res.statusCode);
+    }
+    return body;
+  }
+
+  Future<dynamic> _get(String path, [Map<String, String>? query]) =>
+      _send(() => _http.get(_uri(path, query), headers: _headers));
+
+  Future<dynamic> _post(String path, [Object? body]) =>
+      _send(() => _http.post(_uri(path), headers: _headers, body: jsonEncode(body ?? {})));
+
+  // ---- auth ----
+
+  Future<(String, User)> login(String email, String password) async {
+    final j = await _post('/api/auth/login', {'email': email, 'password': password});
+    return (j['token'] as String, User.fromJson(j['user'] as Map<String, dynamic>));
+  }
+
+  Future<(String, User)> register(String name, String email, String password) async {
+    final j = await _post('/api/auth/register', {'name': name, 'email': email, 'password': password});
+    return (j['token'] as String, User.fromJson(j['user'] as Map<String, dynamic>));
+  }
+
+  Future<User> me() async => User.fromJson(await _get('/api/me') as Map<String, dynamic>);
+
+  // ---- users & chats ----
+
+  Future<List<User>> users({String query = ''}) async {
+    final list = await _get('/api/users', {if (query.isNotEmpty) 'q': query}) as List;
+    return list.map((e) => User.fromJson(e as Map<String, dynamic>)).toList();
+  }
+
+  Future<List<(Conversation, User)>> conversations() async {
+    final list = await _get('/api/conversations') as List;
+    return list.map((e) => Conversation.fromJson(e as Map<String, dynamic>)).toList();
+  }
+
+  Future<(Conversation, User)> openConversation(String userId) async =>
+      Conversation.fromJson(await _post('/api/conversations', {'userId': userId}) as Map<String, dynamic>);
+
+  Future<List<Message>> messages(String conversationId, {String? before, int limit = 50}) async {
+    final list =
+        await _get('/api/conversations/$conversationId/messages', {'limit': '$limit', 'before': ?before}) as List;
+    return list.map((e) => Message.fromJson(e as Map<String, dynamic>)).toList();
+  }
+
+  Future<Message> sendMessage(String conversationId, String text, String clientId) async {
+    final j = await _post('/api/conversations/$conversationId/messages', {'text': text, 'clientId': clientId});
+    return Message.fromJson(j as Map<String, dynamic>, clientId: clientId);
+  }
+}
