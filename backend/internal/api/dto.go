@@ -1,0 +1,98 @@
+package api
+
+import (
+	"time"
+
+	"github.com/flutterchatapp/backend/internal/store"
+)
+
+type userDTO struct {
+	ID       string    `json:"id"`
+	Name     string    `json:"name"`
+	Email    string    `json:"email"`
+	Online   bool      `json:"online"`
+	LastSeen time.Time `json:"lastSeen"`
+}
+
+type messageDTO struct {
+	ID             string    `json:"id"`
+	ConversationID string    `json:"conversationId"`
+	SenderID       string    `json:"senderId"`
+	Text           string    `json:"text"`
+	CreatedAt      time.Time `json:"createdAt"`
+}
+
+type conversationDTO struct {
+	ID           string      `json:"id"`
+	Peer         userDTO     `json:"peer"`
+	LastMessage  *messageDTO `json:"lastMessage"`
+	Unread       int64       `json:"unread"`
+	PeerLastRead *time.Time  `json:"peerLastRead"`
+	UpdatedAt    time.Time   `json:"updatedAt"`
+}
+
+type authResponse struct {
+	Token string  `json:"token"`
+	User  userDTO `json:"user"`
+}
+
+func (s *Server) toUser(u store.User) userDTO {
+	return userDTO{
+		ID:       u.ID.Hex(),
+		Name:     u.Name,
+		Email:    u.Email,
+		Online:   s.hub.Online(u.ID.Hex()),
+		LastSeen: u.LastSeen,
+	}
+}
+
+func toMessage(m store.Message) messageDTO {
+	return messageDTO{
+		ID:             m.ID.Hex(),
+		ConversationID: m.ConversationID.Hex(),
+		SenderID:       m.SenderID.Hex(),
+		Text:           m.Text,
+		CreatedAt:      m.CreatedAt,
+	}
+}
+
+// ---------- websocket frames ----------
+
+// clientFrame is anything the app sends over the socket.
+type clientFrame struct {
+	Type           string `json:"type"` // message.send | typing | read
+	ConversationID string `json:"conversationId"`
+	Text           string `json:"text,omitempty"`
+	ClientID       string `json:"clientId,omitempty"`
+}
+
+type messageEvent struct {
+	Type     string     `json:"type"` // message.new
+	Message  messageDTO `json:"message"`
+	ClientID string     `json:"clientId,omitempty"`
+}
+
+type typingEvent struct {
+	Type           string `json:"type"` // typing
+	ConversationID string `json:"conversationId"`
+	UserID         string `json:"userId"`
+}
+
+type readEvent struct {
+	Type           string    `json:"type"` // read
+	ConversationID string    `json:"conversationId"`
+	UserID         string    `json:"userId"`
+	At             time.Time `json:"at"`
+}
+
+type presenceEvent struct {
+	Type     string    `json:"type"` // presence
+	UserID   string    `json:"userId"`
+	Online   bool      `json:"online"`
+	LastSeen time.Time `json:"lastSeen"`
+}
+
+type errorEvent struct {
+	Type  string `json:"type"` // error
+	Error string `json:"error"`
+}

@@ -1,0 +1,281 @@
+// Package store wraps all MongoDB access for the chat backend.
+package store
+
+import (
+	"context"
+	"errors"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+)
+
+var (
+	ErrNotFound   = errors.New("not found")
+	ErrEmailTaken = errors.New("email already registered")
+)
+
+type User struct {
+	ID           bson.ObjectID `bson:"_id,omitempty"`
+	Name         string        `bson:"name"`
+	Email        string        `bson:"email"`
+	PasswordHash string        `bson:"passwordHash"`
+	CreatedAt    time.Time     `bson:"createdAt"`
+	LastSeen     time.Time     `bson:"lastSeen"`
+}
+
+type Message struct {
+	ID             bson.ObjectID `bson:"_id,omitempty"`
+	ConversationID bson.ObjectID `bson:"conversationId"`
+	SenderID       bson.ObjectID `bson:"senderId"`
+	Text           string        `bson:"text"`
+	CreatedAt      time.Time     `bson:"createdAt"`
+}
+
+type Conversation struct {
+	ID           bson.ObjectID   `bson:"_id,omitempty"`
+	Key          string          `bson:"key"` // sorted participant ids, unique per pair
+	Participants []bson.ObjectID `bson:"participants"`
+	LastMessage  *Message        `bson:"lastMessage,omitempty"`
+	// LastRead maps participant hex id -> time they last read the conversation.
+	LastRead  map[string]time.Time `bson:"lastRead"`
+	CreatedAt time.Time            `bson:"createdAt"`
+	UpdatedAt time.Time            `bson:"updatedAt"`
+}
+
+// Peer returns the participant that is not uid.
+func (c *Conversation) Peer(uid bson.ObjectID) bson.ObjectID {
+	for _, p := range c.Participants {
+		if p != uid {
+			return p
+		}
+	}
+	return uid
+}
+
+func (c *Conversation) HasParticipant(uid bson.ObjectID) bool {
+	return slices.Contains(c.Participants, uid)
+}
+
+type Store struct {
+	client *mongo.Client
+	users  *mongo.Collection
+	convs  *mongo.Collection
+	msgs   *mongo.Collection
+}
+
+func New(ctx context.Context, uri, dbName string) (*Store, error) {
+	client, err := mongo.Connect(options.Client().ApplyURI(uri))
+	if err != nil {
+		return nil, err
+	}
+	pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := client.Ping(pingCtx, nil); err != nil {
+		return nil, err
+	}
+	db := client.Database(dbName)
+	s := &Store{
+		client: client,
+		users:  db.Collection("users"),
+		convs:  db.Collection("conversations"),
+		msgs:   db.Collection("messages"),
+	}
+	return s, s.ensureIndexes(ctx)
+}
+
+func (s *Store) Close(ctx context.Context) error { return s.client.Disconnect(ctx) }
+
+func (s *Store) ensureIndexes(ctx context.Context) error {
+	if _, err := s.users.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys:    bson.D{{Key: "email", Value: 1}},
+		Options: options.Index().SetUnique(true),
+	}); err != nil {
+		return err
+	}
+	if _, err := s.convs.Indexes().CreateMany(ctx, []mongo.IndexModel{
+		{Keys: bson.D{{Key: "key", Value: 1}}, Options: options.Index().SetUnique(true)},
+		{Keys: bson.D{{Key: "participants", Value: 1}, {Key: "updatedAt", Value: -1}}},
+	}); err != nil {
+		return err
+	}
+	_, err := s.msgs.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{{Key: "conversationId", Value: 1}, {Key: "_id", Value: -1}},
+	})
+	return err
+}
+
+// ---------- users ----------
+
+func (s *Store) CreateUser(ctx context.Context, u *User) error {
+	now := time.Now().UTC()
+	u.CreatedAt, u.LastSeen = now, now
+	res, err := s.users.InsertOne(ctx, u)
+	if mongo.IsDuplicateKeyError(err) {
+		return ErrEmailTaken
+	}
+	if err != nil {
+		return err
+	}
+	u.ID = res.InsertedID.(bson.ObjectID)
+	return nil
+}
+
+func (s *Store) findUser(ctx context.Context, filter any) (*User, error) {
+	var u User
+	err := s.users.FindOne(ctx, filter).Decode(&u)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil, ErrNotFound
+	}
+	return &u, err
+}
+
+func (s *Store) UserByEmail(ctx context.Context, email string) (*User, error) {
+	return s.findUser(ctx, bson.M{"email": email})
+}
+
+func (s *Store) UserByID(ctx context.Context, id bson.ObjectID) (*User, error) {
+	return s.findUser(ctx, bson.M{"_id": id})
+}
+
+func (s *Store) UsersByIDs(ctx context.Context, ids []bson.ObjectID) (map[bson.ObjectID]User, error) {
+	out := make(map[bson.ObjectID]User, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	cur, err := s.users.Find(ctx, bson.M{"_id": bson.M{"$in": ids}})
+	if err != nil {
+		return nil, err
+	}
+	var users []User
+	if err := cur.All(ctx, &users); err != nil {
+		return nil, err
+	}
+	for _, u := range users {
+		out[u.ID] = u
+	}
+	return out, nil
+}
+
+// SearchUsers finds users by name or email (case-insensitive), excluding one id.
+func (s *Store) SearchUsers(ctx context.Context, q string, exclude bson.ObjectID, limit int64) ([]User, error) {
+	filter := bson.M{"_id": bson.M{"$ne": exclude}}
+	if q = strings.TrimSpace(q); q != "" {
+		rx := bson.Regex{Pattern: regexp.QuoteMeta(q), Options: "i"}
+		filter["$or"] = bson.A{bson.M{"name": rx}, bson.M{"email": rx}}
+	}
+	cur, err := s.users.Find(ctx, filter,
+		options.Find().SetSort(bson.D{{Key: "name", Value: 1}}).SetLimit(limit))
+	if err != nil {
+		return nil, err
+	}
+	users := []User{}
+	return users, cur.All(ctx, &users)
+}
+
+func (s *Store) TouchLastSeen(ctx context.Context, id bson.ObjectID, at time.Time) error {
+	_, err := s.users.UpdateByID(ctx, id, bson.M{"$set": bson.M{"lastSeen": at}})
+	return err
+}
+
+// ---------- conversations ----------
+
+func pairKey(a, b bson.ObjectID) string {
+	ids := []string{a.Hex(), b.Hex()}
+	slices.Sort(ids)
+	return ids[0] + ":" + ids[1]
+}
+
+// GetOrCreateDirect returns the 1:1 conversation between a and b, creating it if needed.
+func (s *Store) GetOrCreateDirect(ctx context.Context, a, b bson.ObjectID) (*Conversation, error) {
+	now := time.Now().UTC()
+	var c Conversation
+	err := s.convs.FindOneAndUpdate(ctx,
+		bson.M{"key": pairKey(a, b)},
+		bson.M{"$setOnInsert": bson.M{
+			"participants": bson.A{a, b},
+			"lastRead":     bson.M{},
+			"createdAt":    now,
+			"updatedAt":    now,
+		}},
+		options.FindOneAndUpdate().SetUpsert(true).SetReturnDocument(options.After),
+	).Decode(&c)
+	return &c, err
+}
+
+func (s *Store) ConversationByID(ctx context.Context, id bson.ObjectID) (*Conversation, error) {
+	var c Conversation
+	err := s.convs.FindOne(ctx, bson.M{"_id": id}).Decode(&c)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil, ErrNotFound
+	}
+	return &c, err
+}
+
+// ConversationsFor lists conversations of uid that have at least one message, newest first.
+func (s *Store) ConversationsFor(ctx context.Context, uid bson.ObjectID) ([]Conversation, error) {
+	cur, err := s.convs.Find(ctx,
+		bson.M{"participants": uid, "lastMessage": bson.M{"$exists": true}},
+		options.Find().SetSort(bson.D{{Key: "updatedAt", Value: -1}}).SetLimit(200))
+	if err != nil {
+		return nil, err
+	}
+	convs := []Conversation{}
+	return convs, cur.All(ctx, &convs)
+}
+
+func (s *Store) MarkRead(ctx context.Context, convID, uid bson.ObjectID, at time.Time) error {
+	_, err := s.convs.UpdateByID(ctx, convID, bson.M{"$max": bson.M{"lastRead." + uid.Hex(): at}})
+	return err
+}
+
+func (s *Store) UnreadCount(ctx context.Context, c *Conversation, uid bson.ObjectID) (int64, error) {
+	if c.LastMessage == nil || c.LastMessage.SenderID == uid {
+		return 0, nil
+	}
+	filter := bson.M{"conversationId": c.ID, "senderId": bson.M{"$ne": uid}}
+	if t, ok := c.LastRead[uid.Hex()]; ok {
+		filter["createdAt"] = bson.M{"$gt": t}
+	}
+	return s.msgs.CountDocuments(ctx, filter, options.Count().SetLimit(100))
+}
+
+// ---------- messages ----------
+
+// InsertMessage stores m and updates the conversation preview + sender read marker.
+func (s *Store) InsertMessage(ctx context.Context, m *Message) error {
+	m.CreatedAt = time.Now().UTC()
+	m.ID = bson.NewObjectIDFromTimestamp(m.CreatedAt)
+	if _, err := s.msgs.InsertOne(ctx, m); err != nil {
+		return err
+	}
+	_, err := s.convs.UpdateByID(ctx, m.ConversationID, bson.M{"$set": bson.M{
+		"lastMessage":                  m,
+		"updatedAt":                    m.CreatedAt,
+		"lastRead." + m.SenderID.Hex(): m.CreatedAt,
+	}})
+	return err
+}
+
+// Messages returns up to limit messages older than `before` (if set), oldest first.
+func (s *Store) Messages(ctx context.Context, convID bson.ObjectID, before *bson.ObjectID, limit int64) ([]Message, error) {
+	filter := bson.M{"conversationId": convID}
+	if before != nil {
+		filter["_id"] = bson.M{"$lt": *before}
+	}
+	cur, err := s.msgs.Find(ctx, filter,
+		options.Find().SetSort(bson.D{{Key: "_id", Value: -1}}).SetLimit(limit))
+	if err != nil {
+		return nil, err
+	}
+	msgs := []Message{}
+	if err := cur.All(ctx, &msgs); err != nil {
+		return nil, err
+	}
+	slices.Reverse(msgs)
+	return msgs, nil
+}
