@@ -5,7 +5,7 @@ import 'package:http/http.dart' as http;
 
 import '../models.dart';
 
-/// Backend address. Override with `--dart-define=API_URL=http://192.168.1.10:8080`.
+/// Backend address. Override with `--dart-define=API_URL=http://192.168.1.10:8088`.
 String get apiBaseUrl {
   const fromEnv = String.fromEnvironment('API_URL');
   if (fromEnv.isNotEmpty) return fromEnv;

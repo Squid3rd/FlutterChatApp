@@ -1,0 +1,2 @@
+# Go tooling (gofmt) expects LF; keep Go sources LF even with core.autocrlf=true.
+*.go text eol=lf
