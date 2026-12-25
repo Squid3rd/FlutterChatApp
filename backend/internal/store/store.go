@@ -17,6 +17,8 @@ import (
 var (
 	ErrNotFound   = errors.New("not found")
 	ErrEmailTaken = errors.New("email already registered")
+	ErrForbidden  = errors.New("forbidden")
+	ErrConflict   = errors.New("conflict")
 )
 
 type User struct {
@@ -24,6 +26,7 @@ type User struct {
 	Name         string        `bson:"name"`
 	Email        string        `bson:"email"`
 	PasswordHash string        `bson:"passwordHash"`
+	Bio          string        `bson:"bio,omitempty"`
 	CreatedAt    time.Time     `bson:"createdAt"`
 	LastSeen     time.Time     `bson:"lastSeen"`
 }
@@ -34,6 +37,18 @@ type Message struct {
 	SenderID       bson.ObjectID `bson:"senderId"`
 	Text           string        `bson:"text"`
 	CreatedAt      time.Time     `bson:"createdAt"`
+
+	// Reactions maps an emoji (from an allow-list) to the users who reacted with it.
+	Reactions map[string][]bson.ObjectID `bson:"reactions,omitempty"`
+	Edits     []Edit                     `bson:"edits,omitempty"` // previous versions, oldest first
+	EditedAt  *time.Time                 `bson:"editedAt,omitempty"`
+	Deleted   bool                       `bson:"deleted,omitempty"`
+}
+
+// Edit is a previous version of a message's text.
+type Edit struct {
+	Text string    `bson:"text"`
+	At   time.Time `bson:"at"`
 }
 
 type Conversation struct {
@@ -177,6 +192,24 @@ func (s *Store) SearchUsers(ctx context.Context, q string, exclude bson.ObjectID
 	return users, cur.All(ctx, &users)
 }
 
+// UpdateProfile sets name and bio and returns the updated user.
+func (s *Store) UpdateProfile(ctx context.Context, id bson.ObjectID, name, bio string) (*User, error) {
+	var u User
+	err := s.users.FindOneAndUpdate(ctx, bson.M{"_id": id},
+		bson.M{"$set": bson.M{"name": name, "bio": bio}},
+		options.FindOneAndUpdate().SetReturnDocument(options.After),
+	).Decode(&u)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil, ErrNotFound
+	}
+	return &u, err
+}
+
+func (s *Store) UpdatePassword(ctx context.Context, id bson.ObjectID, hash string) error {
+	_, err := s.users.UpdateByID(ctx, id, bson.M{"$set": bson.M{"passwordHash": hash}})
+	return err
+}
+
 func (s *Store) TouchLastSeen(ctx context.Context, id bson.ObjectID, at time.Time) error {
 	_, err := s.users.UpdateByID(ctx, id, bson.M{"$set": bson.M{"lastSeen": at}})
 	return err
@@ -278,4 +311,66 @@ func (s *Store) Messages(ctx context.Context, convID bson.ObjectID, before *bson
 	}
 	slices.Reverse(msgs)
 	return msgs, nil
+}
+
+func (s *Store) MessageByID(ctx context.Context, id bson.ObjectID) (*Message, error) {
+	var m Message
+	err := s.msgs.FindOne(ctx, bson.M{"_id": id}).Decode(&m)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil, ErrNotFound
+	}
+	return &m, err
+}
+
+func (s *Store) updateMessage(ctx context.Context, filter, update any) (*Message, error) {
+	var m Message
+	err := s.msgs.FindOneAndUpdate(ctx, filter, update,
+		options.FindOneAndUpdate().SetReturnDocument(options.After)).Decode(&m)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil, ErrConflict
+	}
+	if err != nil {
+		return nil, err
+	}
+	// Keep the conversation preview in sync when the changed message is the latest one.
+	_, err = s.convs.UpdateOne(ctx,
+		bson.M{"_id": m.ConversationID, "lastMessage._id": m.ID},
+		bson.M{"$set": bson.M{"lastMessage": m}})
+	return &m, err
+}
+
+// ToggleReaction adds uid's reaction if absent, removes it if present.
+func (s *Store) ToggleReaction(ctx context.Context, m *Message, uid bson.ObjectID, emoji string) (*Message, error) {
+	field := "reactions." + emoji
+	if slices.Contains(m.Reactions[emoji], uid) {
+		out, err := s.updateMessage(ctx, bson.M{"_id": m.ID}, bson.M{"$pull": bson.M{field: uid}})
+		if err != nil || len(out.Reactions[emoji]) > 0 {
+			return out, err
+		}
+		// Drop the empty list so the emoji disappears from the message.
+		return s.updateMessage(ctx, bson.M{"_id": m.ID}, bson.M{"$unset": bson.M{field: ""}})
+	}
+	return s.updateMessage(ctx, bson.M{"_id": m.ID}, bson.M{"$addToSet": bson.M{field: uid}})
+}
+
+// EditMessage replaces the text and keeps the previous version in Edits.
+// Filtering on the old text makes a concurrent edit fail with ErrConflict instead of losing history.
+func (s *Store) EditMessage(ctx context.Context, m *Message, text string) (*Message, error) {
+	now := time.Now().UTC()
+	return s.updateMessage(ctx,
+		bson.M{"_id": m.ID, "text": m.Text, "deleted": bson.M{"$ne": true}},
+		bson.M{
+			"$push": bson.M{"edits": Edit{Text: m.Text, At: now}},
+			"$set":  bson.M{"text": text, "editedAt": now},
+		})
+}
+
+// DeleteMessage soft-deletes: the line stays (so the log keeps its shape) but content and history are wiped.
+func (s *Store) DeleteMessage(ctx context.Context, m *Message) (*Message, error) {
+	return s.updateMessage(ctx,
+		bson.M{"_id": m.ID},
+		bson.M{
+			"$set":   bson.M{"deleted": true, "text": ""},
+			"$unset": bson.M{"edits": "", "reactions": "", "editedAt": ""},
+		})
 }

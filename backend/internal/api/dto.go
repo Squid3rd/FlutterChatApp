@@ -10,16 +10,21 @@ type userDTO struct {
 	ID       string    `json:"id"`
 	Name     string    `json:"name"`
 	Email    string    `json:"email"`
+	Bio      string    `json:"bio"`
 	Online   bool      `json:"online"`
 	LastSeen time.Time `json:"lastSeen"`
 }
 
 type messageDTO struct {
-	ID             string    `json:"id"`
-	ConversationID string    `json:"conversationId"`
-	SenderID       string    `json:"senderId"`
-	Text           string    `json:"text"`
-	CreatedAt      time.Time `json:"createdAt"`
+	ID             string        `json:"id"`
+	ConversationID string        `json:"conversationId"`
+	SenderID       string        `json:"senderId"`
+	Text           string        `json:"text"`
+	CreatedAt      time.Time     `json:"createdAt"`
+	Reactions      []reactionDTO `json:"reactions,omitempty"`
+	Edits          []editDTO     `json:"edits,omitempty"`
+	EditedAt       *time.Time    `json:"editedAt,omitempty"`
+	Deleted        bool          `json:"deleted,omitempty"`
 }
 
 type conversationDTO struct {
@@ -41,19 +46,48 @@ func (s *Server) toUser(u store.User) userDTO {
 		ID:       u.ID.Hex(),
 		Name:     u.Name,
 		Email:    u.Email,
+		Bio:      u.Bio,
 		Online:   s.hub.Online(u.ID.Hex()),
 		LastSeen: u.LastSeen,
 	}
 }
 
+type reactionDTO struct {
+	Emoji   string   `json:"emoji"`
+	UserIDs []string `json:"userIds"`
+}
+
+type editDTO struct {
+	Text string    `json:"text"`
+	At   time.Time `json:"at"`
+}
+
+// allowedReactions is both the allow-list and the display order.
+var allowedReactions = []string{"👍", "🚀", "👀", "❤️", "😂", "LGTM"}
+
 func toMessage(m store.Message) messageDTO {
-	return messageDTO{
+	dto := messageDTO{
 		ID:             m.ID.Hex(),
 		ConversationID: m.ConversationID.Hex(),
 		SenderID:       m.SenderID.Hex(),
 		Text:           m.Text,
 		CreatedAt:      m.CreatedAt,
+		EditedAt:       m.EditedAt,
+		Deleted:        m.Deleted,
 	}
+	for _, e := range allowedReactions {
+		if ids := m.Reactions[e]; len(ids) > 0 {
+			r := reactionDTO{Emoji: e}
+			for _, id := range ids {
+				r.UserIDs = append(r.UserIDs, id.Hex())
+			}
+			dto.Reactions = append(dto.Reactions, r)
+		}
+	}
+	for _, e := range m.Edits {
+		dto.Edits = append(dto.Edits, editDTO(e))
+	}
+	return dto
 }
 
 // ---------- websocket frames ----------
@@ -90,6 +124,16 @@ type presenceEvent struct {
 	UserID   string    `json:"userId"`
 	Online   bool      `json:"online"`
 	LastSeen time.Time `json:"lastSeen"`
+}
+
+type messageUpdatedEvent struct {
+	Type    string     `json:"type"` // message.updated (reaction, edit or delete)
+	Message messageDTO `json:"message"`
+}
+
+type userUpdatedEvent struct {
+	Type string  `json:"type"` // user.updated
+	User userDTO `json:"user"`
 }
 
 type errorEvent struct {

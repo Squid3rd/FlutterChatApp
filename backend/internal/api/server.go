@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/mail"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -40,12 +41,17 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/auth/login", s.login)
 
 	mux.Handle("GET /api/me", s.requireAuth(s.me))
+	mux.Handle("PATCH /api/me", s.requireAuth(s.updateMe))
+	mux.Handle("POST /api/me/password", s.requireAuth(s.changePassword))
 	mux.Handle("GET /api/users", s.requireAuth(s.searchUsers))
 	mux.Handle("GET /api/conversations", s.requireAuth(s.listConversations))
 	mux.Handle("POST /api/conversations", s.requireAuth(s.openConversation))
 	mux.Handle("GET /api/conversations/{id}/messages", s.requireAuth(s.listMessages))
 	mux.Handle("POST /api/conversations/{id}/messages", s.requireAuth(s.postMessage))
 	mux.Handle("POST /api/conversations/{id}/read", s.requireAuth(s.markRead))
+	mux.Handle("POST /api/messages/{id}/reactions", s.requireAuth(s.react))
+	mux.Handle("PATCH /api/messages/{id}", s.requireAuth(s.editMessage))
+	mux.Handle("DELETE /api/messages/{id}", s.requireAuth(s.deleteMessage))
 
 	mux.HandleFunc("GET /ws", s.websocket)
 	return withCORS(withLogging(mux))
@@ -130,6 +136,82 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request, uid bson.ObjectID) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.toUser(*u))
+}
+
+// updateMe edits the caller's name/bio and tells everyone else about it.
+func (s *Server) updateMe(w http.ResponseWriter, r *http.Request, uid bson.ObjectID) {
+	var in struct {
+		Name *string `json:"name"`
+		Bio  *string `json:"bio"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	cur, err := s.store.UserByID(r.Context(), uid)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusUnauthorized, "user no longer exists")
+		return
+	}
+	if err != nil {
+		s.internal(w, err)
+		return
+	}
+	name, bio := cur.Name, cur.Bio
+	if in.Name != nil {
+		name = strings.TrimSpace(*in.Name)
+	}
+	if in.Bio != nil {
+		bio = strings.TrimSpace(*in.Bio)
+	}
+	if name == "" || utf8.RuneCountInString(name) > 40 {
+		writeError(w, http.StatusBadRequest, "name must be 1-40 characters")
+		return
+	}
+	if utf8.RuneCountInString(bio) > 140 {
+		writeError(w, http.StatusBadRequest, "bio must be at most 140 characters")
+		return
+	}
+	u, err := s.store.UpdateProfile(r.Context(), uid, name, bio)
+	if err != nil {
+		s.internal(w, err)
+		return
+	}
+	dto := s.toUser(*u)
+	s.hub.Broadcast(userUpdatedEvent{Type: "user.updated", User: dto}, "")
+	writeJSON(w, http.StatusOK, dto)
+}
+
+func (s *Server) changePassword(w http.ResponseWriter, r *http.Request, uid bson.ObjectID) {
+	var in struct {
+		Current string `json:"current"`
+		Next    string `json:"next"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	if len(in.Next) < 6 {
+		writeError(w, http.StatusBadRequest, "new password must be at least 6 characters")
+		return
+	}
+	u, err := s.store.UserByID(r.Context(), uid)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "user no longer exists")
+		return
+	}
+	if !auth.CheckPassword(u.PasswordHash, in.Current) {
+		writeError(w, http.StatusForbidden, "current password is incorrect")
+		return
+	}
+	hash, err := auth.HashPassword(in.Next)
+	if err != nil {
+		s.internal(w, err)
+		return
+	}
+	if err := s.store.UpdatePassword(r.Context(), uid, hash); err != nil {
+		s.internal(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // ---------- users ----------
@@ -338,6 +420,106 @@ func (s *Server) doMarkRead(ctx context.Context, c *store.Conversation, uid bson
 	return nil
 }
 
+// messageFor loads the {id} message and its conversation, checking uid participates.
+// When ownOnly is set, only the sender may proceed.
+func (s *Server) messageFor(w http.ResponseWriter, r *http.Request, uid bson.ObjectID, ownOnly bool) (*store.Message, *store.Conversation, bool) {
+	id, err := bson.ObjectIDFromHex(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid message id")
+		return nil, nil, false
+	}
+	ctx := r.Context()
+	m, err := s.store.MessageByID(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "message not found")
+		return nil, nil, false
+	}
+	if err != nil {
+		s.internal(w, err)
+		return nil, nil, false
+	}
+	c, err := s.store.ConversationByID(ctx, m.ConversationID)
+	if err != nil || !c.HasParticipant(uid) {
+		writeError(w, http.StatusNotFound, "message not found")
+		return nil, nil, false
+	}
+	if m.Deleted {
+		writeError(w, http.StatusGone, "message was deleted")
+		return nil, nil, false
+	}
+	if ownOnly && m.SenderID != uid {
+		writeError(w, http.StatusForbidden, "you can only change your own messages")
+		return nil, nil, false
+	}
+	return m, c, true
+}
+
+func (s *Server) respondMessageUpdate(w http.ResponseWriter, c *store.Conversation, m *store.Message, err error) {
+	if errors.Is(err, store.ErrConflict) {
+		writeError(w, http.StatusConflict, "message changed meanwhile, try again")
+		return
+	}
+	if err != nil {
+		s.internal(w, err)
+		return
+	}
+	dto := toMessage(*m)
+	s.hub.Send(messageUpdatedEvent{Type: "message.updated", Message: dto}, participantIDs(c)...)
+	writeJSON(w, http.StatusOK, dto)
+}
+
+func (s *Server) react(w http.ResponseWriter, r *http.Request, uid bson.ObjectID) {
+	var in struct {
+		Emoji string `json:"emoji"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	if !slices.Contains(allowedReactions, in.Emoji) {
+		writeError(w, http.StatusBadRequest, "unsupported reaction")
+		return
+	}
+	m, c, ok := s.messageFor(w, r, uid, false)
+	if !ok {
+		return
+	}
+	out, err := s.store.ToggleReaction(r.Context(), m, uid, in.Emoji)
+	s.respondMessageUpdate(w, c, out, err)
+}
+
+func (s *Server) editMessage(w http.ResponseWriter, r *http.Request, uid bson.ObjectID) {
+	var in struct {
+		Text string `json:"text"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	text := strings.TrimSpace(in.Text)
+	if text == "" || utf8.RuneCountInString(text) > maxMessageLen {
+		writeError(w, http.StatusBadRequest, "message must be 1-4000 characters")
+		return
+	}
+	m, c, ok := s.messageFor(w, r, uid, true)
+	if !ok {
+		return
+	}
+	if text == m.Text {
+		writeJSON(w, http.StatusOK, toMessage(*m))
+		return
+	}
+	out, err := s.store.EditMessage(r.Context(), m, text)
+	s.respondMessageUpdate(w, c, out, err)
+}
+
+func (s *Server) deleteMessage(w http.ResponseWriter, r *http.Request, uid bson.ObjectID) {
+	m, c, ok := s.messageFor(w, r, uid, true)
+	if !ok {
+		return
+	}
+	out, err := s.store.DeleteMessage(r.Context(), m)
+	s.respondMessageUpdate(w, c, out, err)
+}
+
 func participantIDs(c *store.Conversation) []string {
 	ids := make([]string, len(c.Participants))
 	for i, p := range c.Participants {
@@ -409,7 +591,7 @@ func withCORS(next http.Handler) http.Handler {
 		h := w.Header()
 		h.Set("Access-Control-Allow-Origin", "*")
 		h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
-		h.Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		h.Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return

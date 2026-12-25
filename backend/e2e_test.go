@@ -176,6 +176,79 @@ func TestE2E(t *testing.T) {
 		t.Fatalf("outsider should get 404, got %d", code)
 	}
 
+	// Reactions, edits and deletes are broadcast as message.updated.
+	msgID := msgs[1]["id"].(string) // Bob's "hi Alice"
+	var reacted map[string]any
+	if code := call(t, "POST", "/api/messages/"+msgID+"/reactions", alice.Token, map[string]string{"emoji": "🚀"}, &reacted); code != 200 {
+		t.Fatalf("react: %d", code)
+	}
+	if rs, _ := reacted["reactions"].([]any); len(rs) != 1 || rs[0].(map[string]any)["emoji"] != "🚀" {
+		t.Fatalf("reactions: %v", reacted)
+	}
+	if ev := next(t, ctx, wsB, "message.updated"); ev["message"].(map[string]any)["id"] != msgID {
+		t.Fatalf("message.updated: %v", ev)
+	}
+	reacted = nil
+	call(t, "POST", "/api/messages/"+msgID+"/reactions", alice.Token, map[string]string{"emoji": "🚀"}, &reacted)
+	if reacted["reactions"] != nil {
+		t.Fatalf("second toggle should remove reaction: %v", reacted)
+	}
+	if code := call(t, "POST", "/api/messages/"+msgID+"/reactions", alice.Token, map[string]string{"emoji": "💩"}, nil); code != 400 {
+		t.Fatalf("unknown emoji should be 400, got %d", code)
+	}
+	if code := call(t, "POST", "/api/messages/"+msgID+"/reactions", eve.Token, map[string]string{"emoji": "👍"}, nil); code != 404 {
+		t.Fatalf("outsider reaction should be 404, got %d", code)
+	}
+	if code := call(t, "PATCH", "/api/messages/"+msgID, alice.Token, map[string]string{"text": "hijack"}, nil); code != 403 {
+		t.Fatalf("editing someone else's message should be 403, got %d", code)
+	}
+	var edited map[string]any
+	if code := call(t, "PATCH", "/api/messages/"+msgID, bob.Token, map[string]string{"text": "hi Alice!!"}, &edited); code != 200 {
+		t.Fatalf("edit: %d", code)
+	}
+	if edits, _ := edited["edits"].([]any); edited["text"] != "hi Alice!!" || len(edits) != 1 || edits[0].(map[string]any)["text"] != "hi Alice" {
+		t.Fatalf("edit history: %v", edited)
+	}
+	var deleted map[string]any
+	if code := call(t, "DELETE", "/api/messages/"+msgID, bob.Token, nil, &deleted); code != 200 {
+		t.Fatalf("delete: %d", code)
+	}
+	if deleted["deleted"] != true || deleted["text"] != "" || deleted["edits"] != nil {
+		t.Fatalf("deleted message should be wiped: %v", deleted)
+	}
+	if code := call(t, "PATCH", "/api/messages/"+msgID, bob.Token, map[string]string{"text": "back"}, nil); code != 410 {
+		t.Fatalf("editing a deleted message should be 410, got %d", code)
+	}
+	var convsAfter []map[string]any
+	call(t, "GET", "/api/conversations", alice.Token, nil, &convsAfter)
+	if last := convsAfter[0]["lastMessage"].(map[string]any); last["deleted"] != true {
+		t.Fatalf("conversation preview should reflect deletion: %v", last)
+	}
+
+	// Profile edit is broadcast to other sockets.
+	var updated map[string]any
+	if code := call(t, "PATCH", "/api/me", alice.Token, map[string]string{"name": "Alice W.", "bio": "shipping code"}, &updated); code != 200 {
+		t.Fatalf("update profile: %d", code)
+	}
+	if updated["bio"] != "shipping code" {
+		t.Fatalf("updated: %v", updated)
+	}
+	for {
+		ev := next(t, ctx, wsB, "user.updated")
+		if u := ev["user"].(map[string]any); u["id"] == alice.User.ID && u["name"] == "Alice W." {
+			break
+		}
+	}
+	if code := call(t, "PATCH", "/api/me", alice.Token, map[string]string{"name": "  "}, nil); code != 400 {
+		t.Fatalf("blank name should be 400, got %d", code)
+	}
+	if code := call(t, "POST", "/api/me/password", alice.Token, map[string]string{"current": "wrong", "next": "newpass1"}, nil); code != 403 {
+		t.Fatalf("wrong current password should be 403, got %d", code)
+	}
+	if code := call(t, "POST", "/api/me/password", alice.Token, map[string]string{"current": "secret123", "next": "newpass1"}, nil); code != 204 {
+		t.Fatalf("change password: %d", code)
+	}
+
 	// Presence: Bob disconnects → Alice sees offline.
 	wsB.Close(websocket.StatusNormalClosure, "")
 	for {
