@@ -4,10 +4,9 @@
 
 ```
 FlutterChatApp/
-├── app/              ← Flutter app (ตัวใหม่)
+├── app/              ← Flutter app (ตัวใหม่) — ดีไซน์ดู app/DESIGN.md
 ├── backend/          ← Go API + WebSocket
-├── docker-compose.yml
-└── flutterchatapp/   ← โปรเจกต์ Firebase เดิม (ไม่ได้ใช้แล้ว)
+└── docker-compose.yml
 ```
 
 ## รันแบบเร็ว
@@ -48,6 +47,8 @@ REST (ทุก endpoint ยกเว้น auth ต้องส่ง `Authoriz
 | POST | `/api/auth/register` | `{name, email, password}` → `{token, user}` |
 | POST | `/api/auth/login` | `{email, password}` → `{token, user}` |
 | GET | `/api/me` | |
+| PATCH | `/api/me` | `{name?, bio?}` แก้โปรไฟล์ (bio ≤ 140 ตัวอักษร) แล้ว broadcast `user.updated` |
+| POST | `/api/me/password` | `{current, next}` เปลี่ยนรหัสผ่าน (รหัสเดิมผิด → 403) |
 | GET | `/api/users?q=` | ค้นหาผู้ใช้ (ไม่รวมตัวเอง) |
 | GET | `/api/conversations` | รายการแชท + ข้อความล่าสุด + unread |
 | POST | `/api/conversations` | `{userId}` → เปิด/สร้างห้อง 1:1 |
@@ -58,7 +59,7 @@ REST (ทุก endpoint ยกเว้น auth ต้องส่ง `Authoriz
 WebSocket: `GET /ws?token=<jwt>`
 
 - client → server: `message.send {conversationId, text, clientId}`, `typing {conversationId}`, `read {conversationId}`
-- server → client: `message.new {message, clientId}`, `typing`, `read {userId, at}`, `presence {userId, online, lastSeen}`, `error`
+- server → client: `message.new {message, clientId}`, `typing`, `read {userId, at}`, `presence {userId, online, lastSeen}`, `user.updated {user}`, `error`
 
 ## ทดสอบ
 
