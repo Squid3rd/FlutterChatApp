@@ -2,11 +2,16 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
+import '../chat/commands.dart';
+import '../design/design.dart';
 import '../models.dart';
+import '../services/api_client.dart';
 import '../state/chat_store.dart';
-import '../theme/app_theme.dart';
+import 'chat/composer.dart';
+import 'chat/message_extras.dart';
+import 'chat/rich_message.dart';
 import 'format.dart';
-import 'widgets.dart';
+import 'home_screen.dart' show handleOf;
 
 const _groupGap = Duration(minutes: 5);
 
@@ -27,6 +32,16 @@ class _ChatScreenState extends State<ChatScreen> {
   /// Messages already on screen when we opened the chat; these don't animate in.
   Set<String>? _initialIds;
 
+  /// Unread count when the chat was opened, and the first unread message (for the divider).
+  late final int _unreadAtOpen;
+  String? _unreadAnchorId;
+
+  Message? _editing;
+
+  /// Scrolled up away from the newest message; drives the "↓ new" button.
+  bool _away = false;
+  int _seenPeerCount = 0;
+
   String get _cid => widget.conversationId;
 
   @override
@@ -34,15 +49,36 @@ class _ChatScreenState extends State<ChatScreen> {
     super.initState();
     _store = context.read<ChatStore>();
     _store.activeConversationId = _cid;
+    _unreadAtOpen = _store.conversation(_cid)?.unread ?? 0;
     final cached = _store.messages(_cid);
     if (cached != null) _initialIds = cached.map((m) => m.id).toSet();
     _store.loadMessages(_cid).then((_) {
-      _initialIds ??= _store.messages(_cid)?.map((m) => m.id).toSet();
+      final msgs = _store.messages(_cid) ?? const [];
+      _initialIds ??= msgs.map((m) => m.id).toSet();
+      _unreadAnchorId = _findUnreadAnchor(msgs);
       _store.markRead(_cid);
+      if (mounted) setState(() {});
     });
-    _scroll.addListener(() {
-      if (_scroll.position.pixels > _scroll.position.maxScrollExtent - 400) _store.loadOlder(_cid);
-    });
+    _scroll.addListener(_onScroll);
+  }
+
+  /// Walks back from the newest message until [_unreadAtOpen] peer messages are counted.
+  String? _findUnreadAnchor(List<Message> msgs) {
+    if (_unreadAtOpen == 0) return null;
+    var n = 0;
+    for (var i = msgs.length - 1; i >= 0; i--) {
+      final m = msgs[i];
+      if (m.senderId == _store.me.id || m.isSystem) continue;
+      if (++n == _unreadAtOpen) return m.id;
+    }
+    return null;
+  }
+
+  void _onScroll() {
+    final pos = _scroll.position;
+    if (pos.pixels > pos.maxScrollExtent - 400) _store.loadOlder(_cid);
+    final away = pos.pixels > 240;
+    if (away != _away) setState(() => _away = away);
   }
 
   @override
@@ -54,57 +90,171 @@ class _ChatScreenState extends State<ChatScreen> {
     super.dispose();
   }
 
-  void _send([String? quick]) {
-    final text = quick ?? _text.text;
-    if (text.trim().isEmpty) return;
-    _store.send(_cid, text);
-    if (quick == null) _text.clear();
+  void _toBottom() {
     if (_scroll.hasClients) {
-      _scroll.animateTo(0, duration: const Duration(milliseconds: 250), curve: Curves.easeOutCubic);
+      _scroll.animateTo(0, duration: Motion.of(context, Motion.slow), curve: Motion.enter);
     }
   }
 
+  Future<void> _guard(Future<void> f) async {
+    try {
+      await f;
+    } on ApiException catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('error: ${e.message}')));
+    }
+  }
+
+  void _submit(String raw) {
+    final editing = _editing;
+    if (editing != null) {
+      _cancelEdit();
+      _guard(_store.edit(editing, raw));
+      return;
+    }
+    switch (runCommand(raw, handle: handleOf(_store.me.name))) {
+      case SendText(:final text):
+        _send(text);
+      case NotACommand():
+        _send(raw);
+      case InsertText(:final text, :final cursor):
+        _text.value = TextEditingValue(
+          text: text,
+          selection: TextSelection.collapsed(offset: cursor),
+        );
+        _focus.requestFocus();
+      case SystemLine(:final text):
+        _store.addSystemLine(_cid, text);
+        _text.clear();
+        _toBottom();
+    }
+  }
+
+  void _send(String text) {
+    HapticFeedback.lightImpact();
+    _store.send(_cid, text);
+    _text.clear();
+    _focus.requestFocus();
+    _toBottom();
+  }
+
+  void _startEdit(Message m) {
+    setState(() => _editing = m);
+    _text.value = TextEditingValue(
+      text: m.text,
+      selection: TextSelection.collapsed(offset: m.text.length),
+    );
+    _focus.requestFocus();
+  }
+
+  void _cancelEdit() {
+    setState(() => _editing = null);
+    _text.clear();
+  }
+
+  Future<void> _confirmDelete(Message m) async {
+    final ok = await showDevConfirm(
+      context,
+      title: 'rm message',
+      message: 'ลบข้อความนี้? ทุกคนในแชทจะเห็นเป็น "// message deleted" และกู้คืนไม่ได้',
+      confirm: 'delete',
+    );
+    if (ok) await _guard(_store.delete(m));
+  }
+
+  MessageActions _actionsFor(Message m) {
+    final mine = m.senderId == _store.me.id;
+    return MessageActions(
+      onReact: (e) => _guard(_store.react(m, e)),
+      onCopy: () {
+        Clipboard.setData(ClipboardData(text: m.text));
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(const SnackBar(content: Text('copied to clipboard'), duration: Duration(seconds: 1)));
+      },
+      onEdit: mine ? () => _startEdit(m) : null,
+      onDelete: mine ? () => _confirmDelete(m) : null,
+      onHistory: m.edits.isEmpty ? null : () => _showHistory(m),
+    );
+  }
+
+  void _showHistory(Message m) => showDialog<void>(
+    context: context,
+    builder: (_) => EditHistoryDialog(message: m),
+  );
+
   @override
   Widget build(BuildContext context) {
+    final c = context.dev;
     final store = context.watch<ChatStore>();
     final conv = store.conversation(_cid);
     final peer = conv == null ? null : store.user(conv.peerId);
     if (conv == null || peer == null) {
-      return const Scaffold(
-        body: Center(child: SizedBox.square(dimension: 20, child: CircularProgressIndicator())),
+      return Scaffold(
+        body: Center(child: BrailleSpinner(color: c.accent)),
       );
     }
     final msgs = store.messages(_cid);
     final typing = store.isTyping(_cid);
 
+    final peerCount = msgs?.where((m) => m.senderId == peer.id).length ?? 0;
+    if (!_away) _seenPeerCount = peerCount;
+    final newBelow = peerCount - _seenPeerCount;
+
     return Scaffold(
       body: SafeArea(
         child: Column(
           children: [
-            _ChatHeader(peer: peer, typing: typing),
+            _ChatHeader(peer: peer, typing: typing, conversationId: _cid),
             Expanded(
-              child: Center(
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 820),
-                  child: msgs == null
-                      ? const Center(child: SizedBox.square(dimension: 20, child: CircularProgressIndicator()))
-                      : msgs.isEmpty && !typing
-                      ? _EmptyChat(peer: peer, onQuick: _send)
-                      : _MessageList(
-                          controller: _scroll,
-                          messages: msgs,
-                          me: store.me,
-                          peer: peer,
-                          peerLastRead: conv.peerLastRead,
-                          typing: typing,
-                          animateExcept: _initialIds ?? const {},
-                          loadingOlder: store.hasMore(_cid) && msgs.length >= 50,
-                          onRetry: store.retry,
-                        ),
-                ),
+              child: Stack(
+                children: [
+                  Positioned.fill(
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 860),
+                        child: msgs == null
+                            ? Center(
+                                child: BrailleSpinner(color: c.accent, size: TypeScale.title),
+                              )
+                            : msgs.isEmpty && !typing
+                            ? _EmptyChat(peer: peer, onQuick: _send)
+                            : _MessageLog(
+                                controller: _scroll,
+                                messages: msgs,
+                                me: store.me,
+                                peer: peer,
+                                peerLastRead: conv.peerLastRead,
+                                typing: typing,
+                                animateExcept: _initialIds ?? const {},
+                                unreadAnchorId: _unreadAnchorId,
+                                unreadCount: _unreadAtOpen,
+                                loadingOlder: store.hasMore(_cid) && msgs.length >= 50,
+                                onRetry: store.retry,
+                                actionsFor: _actionsFor,
+                                onReact: (m, e) => _guard(store.react(m, e)),
+                                onHistory: _showHistory,
+                                nameOf: (id) => store.user(id)?.name ?? 'someone',
+                              ),
+                      ),
+                    ),
+                  ),
+                  Positioned(
+                    right: Space.lg,
+                    bottom: Space.md,
+                    child: _JumpButton(visible: _away, newCount: newBelow, onTap: _toBottom),
+                  ),
+                ],
               ),
             ),
-            _Composer(controller: _text, focus: _focus, onSend: _send, onTyping: () => store.typing(_cid)),
+            Composer(
+              controller: _text,
+              focus: _focus,
+              peerHandle: handleOf(peer.name),
+              onSubmit: _submit,
+              onTyping: () => store.typing(_cid),
+              editing: _editing,
+              onCancelEdit: _cancelEdit,
+            ),
           ],
         ),
       ),
@@ -112,29 +262,102 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 }
 
-class _ChatHeader extends StatelessWidget {
-  const _ChatHeader({required this.peer, required this.typing});
-  final User peer;
-  final bool typing;
+class _JumpButton extends StatelessWidget {
+  const _JumpButton({required this.visible, required this.newCount, required this.onTap});
+  final bool visible;
+  final int newCount;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
-    final c = context.c;
-    final status = typing ? 'กำลังพิมพ์…' : (peer.online ? 'ออนไลน์' : lastSeen(peer.lastSeen));
+    final c = context.dev;
+    final dur = Motion.of(context, Motion.base);
+    final hasNew = newCount > 0;
+    return IgnorePointer(
+      ignoring: !visible,
+      child: AnimatedSlide(
+        offset: visible ? Offset.zero : const Offset(0, 0.6),
+        duration: dur,
+        curve: Motion.enter,
+        child: AnimatedOpacity(
+          opacity: visible ? 1 : 0,
+          duration: dur,
+          child: DevPressable(
+            onTap: onTap,
+            semanticLabel: hasNew ? '$newCount ข้อความใหม่' : 'ไปที่ข้อความล่าสุด',
+            builder: (context, s) => AnimatedContainer(
+              duration: Motion.of(context, Motion.fast),
+              padding: const EdgeInsets.symmetric(horizontal: Space.md, vertical: Space.sm),
+              decoration: BoxDecoration(
+                color: hasNew ? c.accent : (s.active ? c.panelHi : c.panel),
+                borderRadius: BorderRadius.circular(Radii.lg),
+                border: Border.all(color: hasNew ? c.accent : c.line),
+              ),
+              child: Text(
+                hasNew ? '↓ $newCount new' : '↓ latest',
+                style: TextStyle(
+                  fontSize: TypeScale.small,
+                  fontWeight: FontWeight.w700,
+                  color: hasNew ? c.onAccent : c.text,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ChatHeader extends StatelessWidget {
+  const _ChatHeader({required this.peer, required this.typing, required this.conversationId});
+  final User peer;
+  final bool typing;
+  final String conversationId;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.dev;
+    final Widget status;
+    if (typing) {
+      status = Row(
+        key: const ValueKey('typing'),
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          BrailleSpinner(color: c.accent, size: TypeScale.caption),
+          const SizedBox(width: 6),
+          Text(
+            'typing…',
+            style: TextStyle(fontSize: TypeScale.caption, color: c.accent),
+          ),
+        ],
+      );
+    } else {
+      status = Text(
+        peer.online ? '● online' : lastSeen(peer.lastSeen),
+        key: ValueKey(peer.online),
+        style: TextStyle(fontSize: TypeScale.caption, color: peer.online ? c.accent : c.comment),
+      );
+    }
 
     return Container(
       height: 60,
       decoration: BoxDecoration(
-        border: Border(bottom: BorderSide(color: c.border)),
+        color: c.panel,
+        border: Border(bottom: BorderSide(color: c.line)),
       ),
       child: Row(
         children: [
           IconButton(
+            tooltip: 'กลับ',
             onPressed: () => Navigator.maybePop(context),
-            icon: Icon(Icons.arrow_back_ios_new_rounded, size: 18, color: c.text),
+            icon: Icon(Icons.chevron_left_rounded, color: c.text),
           ),
-          Avatar(user: peer, size: 36),
-          const SizedBox(width: 12),
+          Hero(
+            tag: 'avatar-${peer.id}',
+            child: Identicon(user: peer, size: 36),
+          ),
+          const SizedBox(width: Space.md),
           Expanded(
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
@@ -144,28 +367,45 @@ class _ChatHeader extends StatelessWidget {
                   peer.name,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 15.5, fontWeight: FontWeight.w600, height: 1.25),
-                ),
-                AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 160),
-                  layoutBuilder: (cur, prev) => Stack(alignment: Alignment.centerLeft, children: [...prev, ?cur]),
-                  child: Text(
-                    status,
-                    key: ValueKey(status),
-                    style: TextStyle(fontSize: 12.5, color: c.muted, height: 1.3),
+                  style: TextStyle(
+                    fontSize: TypeScale.bodyLg,
+                    fontWeight: FontWeight.w700,
+                    color: context.handleColor(peer.id),
+                    height: 1.2,
                   ),
+                ),
+                const SizedBox(height: 2),
+                Row(
+                  children: [
+                    AnimatedSwitcher(duration: Motion.of(context, Motion.fast), child: status),
+                    if (peer.bio.isNotEmpty)
+                      Flexible(
+                        child: Text(
+                          '  // ${peer.bio}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: TypeScale.caption, color: c.comment),
+                        ),
+                      ),
+                  ],
                 ),
               ],
             ),
           ),
-          const SizedBox(width: 16),
+          Padding(
+            padding: const EdgeInsets.only(right: Space.lg),
+            child: Text(
+              '#${conversationId.substring(conversationId.length - 6)}',
+              style: TextStyle(fontSize: TypeScale.caption, color: c.comment),
+            ),
+          ),
         ],
       ),
     );
   }
 }
 
-/// One row in the reversed list: a message, a day separator or the typing bubble.
+/// One row in the reversed list.
 sealed class _Item {}
 
 class _MsgItem extends _Item {
@@ -179,10 +419,13 @@ class _DayItem extends _Item {
   final DateTime day;
 }
 
+class _UnreadItem extends _Item {}
+
 class _TypingItem extends _Item {}
 
-class _MessageList extends StatelessWidget {
-  const _MessageList({
+/// The conversation rendered as a log: a coloured gutter per sender, handle + time on the first line.
+class _MessageLog extends StatelessWidget {
+  const _MessageLog({
     required this.controller,
     required this.messages,
     required this.me,
@@ -190,8 +433,14 @@ class _MessageList extends StatelessWidget {
     required this.peerLastRead,
     required this.typing,
     required this.animateExcept,
+    required this.unreadAnchorId,
+    required this.unreadCount,
     required this.loadingOlder,
     required this.onRetry,
+    required this.actionsFor,
+    required this.onReact,
+    required this.onHistory,
+    required this.nameOf,
   });
 
   final ScrollController controller;
@@ -201,16 +450,24 @@ class _MessageList extends StatelessWidget {
   final DateTime? peerLastRead;
   final bool typing;
   final Set<String> animateExcept;
+  final String? unreadAnchorId;
+  final int unreadCount;
   final bool loadingOlder;
   final ValueChanged<Message> onRetry;
+  final MessageActions Function(Message) actionsFor;
+  final void Function(Message, String) onReact;
+  final ValueChanged<Message> onHistory;
+  final String Function(String) nameOf;
 
   List<_Item> _buildItems() {
     bool joined(Message a, Message b) =>
+        !a.isSystem &&
+        !b.isSystem &&
         a.senderId == b.senderId &&
         b.createdAt.difference(a.createdAt).abs() < _groupGap &&
         sameDay(a.createdAt, b.createdAt);
 
-    // The newest message of mine the peer has read gets a "seen" label.
+    // The newest message of mine the peer has read gets a "seen" mark.
     String? seenId;
     if (peerLastRead != null) {
       for (final m in messages.reversed) {
@@ -227,11 +484,13 @@ class _MessageList extends StatelessWidget {
       final prev = i > 0 ? messages[i - 1] : null;
       final next = i < messages.length - 1 ? messages[i + 1] : null;
       if (prev == null || !sameDay(prev.createdAt, m.createdAt)) items.add(_DayItem(m.createdAt));
+      final anchor = m.id == unreadAnchorId;
+      if (anchor) items.add(_UnreadItem());
       items.add(
         _MsgItem(
           m,
-          startsGroup: prev == null || !joined(prev, m),
-          endsGroup: next == null || !joined(m, next),
+          startsGroup: anchor || prev == null || !joined(prev, m),
+          endsGroup: next == null || next.id == unreadAnchorId || !joined(m, next),
           showSeen: m.id == seenId,
         ),
       );
@@ -242,188 +501,355 @@ class _MessageList extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final c = context.dev;
     final items = _buildItems();
-    final maxBubble = (MediaQuery.sizeOf(context).width * 0.72).clamp(0.0, 520.0);
+    final peerColor = context.handleColor(peer.id);
 
     return ListView.builder(
       controller: controller,
       reverse: true,
       keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+      padding: const EdgeInsets.fromLTRB(Space.md, Space.md, Space.md, Space.lg),
       itemCount: items.length + (loadingOlder ? 1 : 0),
       itemBuilder: (context, i) {
         if (i == items.length) {
-          return const Padding(
-            padding: EdgeInsets.all(16),
-            child: Center(child: SizedBox.square(dimension: 16, child: CircularProgressIndicator())),
+          return Padding(
+            padding: const EdgeInsets.all(Space.lg),
+            child: Center(child: BrailleSpinner(color: c.comment)),
           );
         }
         return switch (items[i]) {
-          _DayItem(:final day) => _DayLabel(day: day),
-          _TypingItem() => const _Appear(
-            key: ValueKey('typing'),
-            child: Padding(
-              padding: EdgeInsets.only(top: 10),
-              child: Align(alignment: Alignment.centerLeft, child: _TypingBubble()),
+          _DayItem(:final day) => LabeledRule(dayLabel(day)),
+          _UnreadItem() => _UnreadDivider(count: unreadCount),
+          _TypingItem() => _NewLine(
+            key: const ValueKey('typing'),
+            color: peerColor,
+            child: _Line(
+              color: peerColor,
+              header: _Header(handle: handleOf(peer.name), color: peerColor),
+              child: Row(
+                children: [
+                  Text(
+                    'is typing ',
+                    style: TextStyle(fontSize: TypeScale.body, color: c.muted),
+                  ),
+                  BrailleSpinner(color: peerColor),
+                ],
+              ),
             ),
           ),
-          final _MsgItem it => _buildMessage(it, maxBubble),
+          final _MsgItem it => _buildMessage(context, it),
         };
       },
     );
   }
 
-  Widget _buildMessage(_MsgItem it, double maxBubble) {
+  Widget _buildMessage(BuildContext context, _MsgItem it) {
+    final c = context.dev;
     final m = it.m;
-    final mine = m.senderId == me.id;
-    final row = Padding(
-      padding: EdgeInsets.only(top: it.startsGroup ? 12 : 2),
-      child: Align(
-        alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
-        child: _Bubble(
-          message: m,
-          mine: mine,
-          startsGroup: it.startsGroup,
-          endsGroup: it.endsGroup,
-          showSeen: it.showSeen,
-          maxWidth: maxBubble,
-          onRetry: () => onRetry(m),
+    final animate = !animateExcept.contains(m.id);
+    final key = ValueKey(m.clientId ?? m.id);
+
+    if (m.isSystem) {
+      final line = _Line(
+        color: c.comment,
+        header: _Header(handle: 'system', color: c.comment, time: clock(m.createdAt)),
+        child: Text(
+          m.text,
+          style: TextStyle(fontSize: TypeScale.small, color: c.muted, height: 1.5),
         ),
+      );
+      return _NewLine(key: key, color: c.comment, child: line);
+    }
+
+    final mine = m.senderId == me.id;
+    final color = mine ? c.accent : context.handleColor(peer.id);
+    final interactive = !m.deleted && m.status == MessageStatus.sent;
+    final actions = actionsFor(m);
+
+    Widget body = _MessageBody(
+      message: m,
+      mine: mine,
+      handle: mine ? handleOf(me.name) : handleOf(peer.name),
+      color: color,
+      showSeen: it.showSeen,
+      animate: animate,
+      onRetry: () => onRetry(m),
+      onHistory: () => onHistory(m),
+    );
+    if (m.reactions.isNotEmpty && !m.deleted) {
+      body = Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          body,
+          ReactionBar(message: m, meId: me.id, onToggle: (e) => onReact(m, e), nameOf: nameOf),
+        ],
+      );
+    }
+
+    Widget line = _Line(
+      color: color,
+      tint: mine,
+      first: it.startsGroup,
+      last: it.endsGroup,
+      header: it.startsGroup
+          ? _Header(handle: mine ? 'you' : handleOf(peer.name), color: color, time: clock(m.createdAt))
+          : null,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onLongPress: interactive ? () => showMessageActions(context, actions) : null,
+        child: body,
       ),
     );
-    final key = ValueKey(m.clientId ?? m.id);
-    if (animateExcept.contains(m.id)) return KeyedSubtree(key: key, child: row);
-    return _Appear(key: key, child: row);
+    if (interactive && hasHardwareKeyboard) line = HoverActions(actions: actions, child: line);
+    return animate ? _NewLine(key: key, color: color, child: line) : KeyedSubtree(key: key, child: line);
   }
 }
 
-class _Bubble extends StatelessWidget {
-  const _Bubble({
-    required this.message,
-    required this.mine,
-    required this.startsGroup,
-    required this.endsGroup,
-    required this.showSeen,
-    required this.maxWidth,
-    required this.onRetry,
-  });
-
-  final Message message;
-  final bool mine, startsGroup, endsGroup, showSeen;
-  final double maxWidth;
-  final VoidCallback onRetry;
+class _UnreadDivider extends StatelessWidget {
+  const _UnreadDivider({required this.count});
+  final int count;
 
   @override
   Widget build(BuildContext context) {
-    final c = context.c;
-    const big = Radius.circular(18), small = Radius.circular(5);
-    // Corners facing the neighbouring bubble of the same group are tightened.
-    final radius = mine
-        ? BorderRadius.only(
-            topLeft: big,
-            bottomLeft: big,
-            topRight: startsGroup ? big : small,
-            bottomRight: endsGroup ? big : small,
-          )
-        : BorderRadius.only(
-            topRight: big,
-            bottomRight: big,
-            topLeft: startsGroup ? big : small,
-            bottomLeft: endsGroup ? big : small,
-          );
-    final failed = message.status == MessageStatus.failed;
-    final sending = message.status == MessageStatus.sending;
-
-    String? meta;
-    if (failed) {
-      meta = 'ส่งไม่สำเร็จ · แตะเพื่อลองใหม่';
-    } else if (showSeen) {
-      meta = 'อ่านแล้ว · ${clock(message.createdAt)}';
-    } else if (endsGroup) {
-      meta = sending ? 'กำลังส่ง…' : clock(message.createdAt);
-    }
-
-    return Column(
-      crossAxisAlignment: mine ? CrossAxisAlignment.end : CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        GestureDetector(
-          onTap: failed ? onRetry : null,
-          onLongPress: () {
-            Clipboard.setData(ClipboardData(text: message.text));
-            HapticFeedback.selectionClick();
-            ScaffoldMessenger.of(context)
-              ..hideCurrentSnackBar()
-              ..showSnackBar(const SnackBar(content: Text('คัดลอกแล้ว'), duration: Duration(seconds: 1)));
-          },
-          child: AnimatedOpacity(
-            duration: const Duration(milliseconds: 150),
-            opacity: sending ? 0.6 : 1,
-            child: Container(
-              constraints: BoxConstraints(maxWidth: maxWidth),
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
-              decoration: BoxDecoration(
-                borderRadius: radius,
-                color: mine ? c.ink : c.surface,
-                border: failed ? Border.all(color: c.danger) : null,
-              ),
-              child: Text(message.text, style: TextStyle(fontSize: 15, height: 1.4, color: mine ? c.onInk : c.text)),
+    final c = context.dev;
+    final line = Expanded(child: Container(height: 1, color: c.accent.withValues(alpha: 0.6)));
+    return Padding(
+      padding: const EdgeInsets.only(top: Space.lg),
+      child: Row(
+        children: [
+          line,
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: Space.md),
+            child: Text(
+              '$count new message${count == 1 ? '' : 's'}',
+              style: TextStyle(fontSize: TypeScale.caption, color: c.accent, fontWeight: FontWeight.w700),
             ),
           ),
-        ),
-        if (meta != null)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(4, 4, 4, 0),
-            child: Text(meta, style: TextStyle(fontSize: 11.5, color: failed ? c.danger : c.faint)),
-          ),
-      ],
+          line,
+        ],
+      ),
     );
   }
 }
 
-class _TypingBubble extends StatelessWidget {
-  const _TypingBubble();
-
-  @override
-  Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
-    decoration: BoxDecoration(color: context.c.surface, borderRadius: BorderRadius.circular(18)),
-    child: const TypingDots(size: 5.5),
-  );
-}
-
-class _DayLabel extends StatelessWidget {
-  const _DayLabel({required this.day});
-  final DateTime day;
+class _Header extends StatelessWidget {
+  const _Header({required this.handle, required this.color, this.time});
+  final String handle;
+  final Color color;
+  final String? time;
 
   @override
   Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.only(top: 20, bottom: 6),
-    child: Center(
-      child: Text(
-        dayLabel(day),
-        style: TextStyle(fontSize: 12, color: context.c.faint, fontWeight: FontWeight.w500),
+    padding: const EdgeInsets.only(bottom: 2),
+    child: Text.rich(
+      TextSpan(
+        style: const TextStyle(fontSize: TypeScale.small),
+        children: [
+          TextSpan(
+            text: handle,
+            style: TextStyle(color: color, fontWeight: FontWeight.w700),
+          ),
+          if (time != null)
+            TextSpan(
+              text: '  $time',
+              style: TextStyle(color: context.dev.comment),
+            ),
+        ],
       ),
     ),
   );
 }
 
-/// New messages fade and rise in. Short and quiet.
-class _Appear extends StatelessWidget {
-  const _Appear({super.key, required this.child});
+/// A log line with a sender-coloured gutter. Consecutive lines from one sender share the gutter.
+class _Line extends StatelessWidget {
+  const _Line({
+    required this.color,
+    required this.child,
+    this.header,
+    this.tint = false,
+    this.first = true,
+    this.last = true,
+  });
+
+  final Color color;
+  final Widget child;
+  final Widget? header;
+  final bool tint, first, last;
+
+  @override
+  Widget build(BuildContext context) {
+    // The gutter is a separate bar: Flutter can't combine a one-sided border with rounded corners.
+    return Padding(
+      padding: EdgeInsets.only(top: first ? Space.md : 0),
+      child: Stack(
+        children: [
+          Container(
+            width: double.infinity,
+            decoration: BoxDecoration(
+              color: tint ? color.withValues(alpha: 0.06) : null,
+              borderRadius: BorderRadius.only(
+                topRight: first ? const Radius.circular(Radii.sm) : Radius.zero,
+                bottomRight: last ? const Radius.circular(Radii.sm) : Radius.zero,
+              ),
+            ),
+            padding: EdgeInsets.fromLTRB(Space.md + 2, first ? 6 : 2, Space.md, last ? 6 : 2),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [?header, child],
+            ),
+          ),
+          Positioned(left: 0, top: 0, bottom: 0, child: Container(width: 2, color: color.withValues(alpha: 0.7))),
+        ],
+      ),
+    );
+  }
+}
+
+class _MessageBody extends StatelessWidget {
+  const _MessageBody({
+    required this.message,
+    required this.mine,
+    required this.handle,
+    required this.color,
+    required this.showSeen,
+    required this.animate,
+    required this.onRetry,
+    required this.onHistory,
+  });
+
+  final Message message;
+  final bool mine, showSeen, animate;
+  final String handle;
+  final Color color;
+  final VoidCallback onRetry;
+  final VoidCallback onHistory;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.dev;
+    if (message.deleted) {
+      return Text(
+        '// message deleted',
+        style: TextStyle(fontSize: TypeScale.small, color: c.comment, fontStyle: FontStyle.italic),
+      );
+    }
+    final failed = message.status == MessageStatus.failed;
+    final sending = message.status == MessageStatus.sending;
+    final style = TextStyle(fontSize: TypeScale.body, height: 1.5, color: c.text);
+
+    final Widget content = message.text.startsWith('/me ')
+        ? Text.rich(
+            TextSpan(
+              style: style.copyWith(fontStyle: FontStyle.italic),
+              children: [
+                TextSpan(
+                  text: '* $handle ',
+                  style: TextStyle(color: color, fontWeight: FontWeight.w700),
+                ),
+                TextSpan(text: message.text.substring(4)),
+              ],
+            ),
+          )
+        : RichMessage(message.text, style: style, animate: animate);
+
+    final trailing = <Widget>[
+      if (message.editedAt != null)
+        DevPressable(
+          onTap: onHistory,
+          semanticLabel: 'ดูประวัติการแก้ไข',
+          builder: (context, s) => Text(
+            '(edited)',
+            style: TextStyle(
+              fontSize: TypeScale.caption,
+              color: s.active ? c.string : c.comment,
+              decoration: s.active ? TextDecoration.underline : null,
+              decorationColor: c.string,
+            ),
+          ),
+        ),
+      if (mine && failed)
+        GestureDetector(
+          onTap: onRetry,
+          child: Text(
+            '✗ failed · แตะเพื่อลองใหม่',
+            style: TextStyle(fontSize: TypeScale.caption, color: c.danger),
+          ),
+        )
+      else if (mine && sending)
+        BrailleSpinner(color: c.comment, size: TypeScale.small)
+      else if (mine && showSeen)
+        Text(
+          '✓✓ seen',
+          style: TextStyle(fontSize: TypeScale.caption, color: c.accent),
+        ),
+    ];
+
+    if (trailing.isEmpty) return content;
+    return Wrap(crossAxisAlignment: WrapCrossAlignment.end, spacing: Space.sm, children: [content, ...trailing]);
+  }
+}
+
+/// Entry effect for new lines: slide in from the left, then a highlight that fades out —
+/// like a line that was just written to a log.
+class _NewLine extends StatefulWidget {
+  const _NewLine({super.key, required this.color, required this.child});
+  final Color color;
   final Widget child;
 
   @override
-  Widget build(BuildContext context) => TweenAnimationBuilder<double>(
-    tween: Tween(begin: 0, end: 1),
-    duration: const Duration(milliseconds: 200),
-    curve: Curves.easeOutCubic,
-    child: child,
-    builder: (context, t, child) => Opacity(
-      opacity: t,
-      child: Transform.translate(offset: Offset(0, (1 - t) * 8), child: child),
-    ),
-  );
+  State<_NewLine> createState() => _NewLineState();
+}
+
+class _NewLineState extends State<_NewLine> with SingleTickerProviderStateMixin {
+  late final AnimationController _c = AnimationController(vsync: this, duration: Motion.flash);
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (Motion.of(context, Motion.flash) == Duration.zero) {
+      _c.value = 1;
+    } else if (!_c.isAnimating && _c.value == 0) {
+      _c.forward();
+    }
+  }
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final enter = CurvedAnimation(
+      parent: _c,
+      curve: const Interval(0, 0.25, curve: Motion.enter),
+    );
+    final flash = CurvedAnimation(
+      parent: _c,
+      curve: const Interval(0.1, 1, curve: Curves.easeOut),
+    );
+    return AnimatedBuilder(
+      animation: _c,
+      child: widget.child,
+      builder: (context, child) => Opacity(
+        opacity: enter.value,
+        child: Transform.translate(
+          offset: Offset((1 - enter.value) * -14, 0),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              color: widget.color.withValues(alpha: 0.16 * (1 - flash.value)),
+              borderRadius: BorderRadius.circular(Radii.sm),
+            ),
+            child: child,
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class _EmptyChat extends StatelessWidget {
@@ -433,144 +859,38 @@ class _EmptyChat extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final c = context.c;
-    const quick = ['สวัสดี', 'ว่างคุยไหม?', 'ยินดีที่ได้รู้จัก'];
+    const quick = ['สวัสดี', 'ว่างคุยไหม?', 'hello, world'];
     return Center(
       child: SingleChildScrollView(
-        padding: const EdgeInsets.all(32),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Avatar(user: peer, size: 64, showOnline: false),
-            const SizedBox(height: 14),
-            Text(
-              peer.name,
-              style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
-              textAlign: TextAlign.center,
-            ),
-            const SizedBox(height: 4),
-            Text(
-              'ยังไม่มีข้อความในแชทนี้',
-              textAlign: TextAlign.center,
-              style: TextStyle(color: c.muted, fontSize: 14),
-            ),
-            const SizedBox(height: 20),
-            Wrap(
-              alignment: WrapAlignment.center,
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                for (final q in quick)
-                  Pressable(
-                    onTap: () => onQuick(q),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(20),
-                        border: Border.all(color: c.border),
-                      ),
-                      child: Text(q, style: const TextStyle(fontSize: 14)),
-                    ),
-                  ),
-              ],
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _Composer extends StatelessWidget {
-  const _Composer({required this.controller, required this.focus, required this.onSend, required this.onTyping});
-  final TextEditingController controller;
-  final FocusNode focus;
-  final VoidCallback onSend;
-  final VoidCallback onTyping;
-
-  @override
-  Widget build(BuildContext context) {
-    final c = context.c;
-    return Container(
-      decoration: BoxDecoration(
-        color: c.bg,
-        border: Border(top: BorderSide(color: c.border)),
-      ),
-      padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
-      child: Center(
+        padding: const EdgeInsets.all(Space.xl),
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 820),
-          child: Container(
-            decoration: BoxDecoration(color: c.surface, borderRadius: BorderRadius.circular(22)),
-            padding: const EdgeInsets.only(right: 5),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                Expanded(
-                  child: Focus(
-                    // Desktop/web: Enter sends, Shift+Enter adds a new line.
-                    onKeyEvent: (node, event) {
-                      if (event is KeyDownEvent &&
-                          (event.logicalKey == LogicalKeyboardKey.enter ||
-                              event.logicalKey == LogicalKeyboardKey.numpadEnter) &&
-                          !HardwareKeyboard.instance.isShiftPressed) {
-                        onSend();
-                        return KeyEventResult.handled;
-                      }
-                      return KeyEventResult.ignored;
-                    },
-                    child: TextField(
-                      controller: controller,
-                      focusNode: focus,
-                      minLines: 1,
-                      maxLines: 5,
-                      textCapitalization: TextCapitalization.sentences,
-                      keyboardType: TextInputType.multiline,
-                      onChanged: (_) => onTyping(),
-                      style: TextStyle(fontSize: 15, color: c.text),
-                      decoration: InputDecoration(
-                        hintText: 'ข้อความ',
-                        hintStyle: TextStyle(color: c.faint),
-                        border: InputBorder.none,
-                        isDense: true,
-                        contentPadding: const EdgeInsets.fromLTRB(18, 12, 8, 12),
-                      ),
-                    ),
-                  ),
-                ),
-                // Only the send button listens to keystrokes; the message list never rebuilds while typing.
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 5),
-                  child: ValueListenableBuilder<TextEditingValue>(
-                    valueListenable: controller,
-                    builder: (context, value, _) => _SendButton(hasText: value.text.trim().isNotEmpty, onSend: onSend),
-                  ),
-                ),
-              ],
-            ),
+          constraints: const BoxConstraints(maxWidth: 420),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Identicon(user: peer, size: 64, showOnline: false),
+              const SizedBox(height: Space.lg),
+              TerminalNote(
+                command: 'cat ~/chats/${handleOf(peer.name)}.log',
+                lines: [
+                  '(empty)',
+                  if (peer.bio.isNotEmpty) '// ${peer.bio}',
+                  'ยังไม่มีข้อความ เริ่มทักก่อนได้เลย หรือพิมพ์ /help',
+                ],
+              ),
+              const SizedBox(height: Space.xl),
+              Wrap(
+                spacing: Space.sm,
+                runSpacing: Space.sm,
+                children: [
+                  for (final q in quick)
+                    DevButton(kind: DevButtonKind.ghost, label: 'echo "$q"', onPressed: () => onQuick(q)),
+                ],
+              ),
+            ],
           ),
         ),
-      ),
-    );
-  }
-}
-
-class _SendButton extends StatelessWidget {
-  const _SendButton({required this.hasText, required this.onSend});
-  final bool hasText;
-  final VoidCallback onSend;
-
-  @override
-  Widget build(BuildContext context) {
-    final c = context.c;
-    return Pressable(
-      onTap: hasText ? onSend : null,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 150),
-        width: 34,
-        height: 34,
-        decoration: BoxDecoration(shape: BoxShape.circle, color: hasText ? c.ink : c.surfaceAlt),
-        child: Icon(Icons.arrow_upward_rounded, size: 19, color: hasText ? c.onInk : c.faint),
       ),
     );
   }

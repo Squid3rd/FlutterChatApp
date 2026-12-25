@@ -61,7 +61,7 @@ class ChatStore extends ChangeNotifier {
       final list = await api.conversations();
       for (final (c, peer) in list) {
         _conversations[c.id] = c;
-        users[peer.id] = peer;
+        _upsert(peer);
       }
       error = null;
     } on ApiException catch (e) {
@@ -75,7 +75,7 @@ class ChatStore extends ChangeNotifier {
   Future<void> refreshUsers() async {
     try {
       for (final u in await api.users()) {
-        users[u.id] = u;
+        _upsert(u);
       }
       _notify();
     } on ApiException catch (_) {
@@ -83,18 +83,34 @@ class ChatStore extends ChangeNotifier {
     }
   }
 
+  /// Keeps one User object per id so every screen (and Session.me) sees updates.
+  User _upsert(User u) {
+    final existing = users[u.id];
+    if (existing == null) return users[u.id] = u;
+    existing
+      ..name = u.name
+      ..bio = u.bio
+      ..online = u.online
+      ..lastSeen = u.lastSeen;
+    return existing;
+  }
+
+  Future<void> updateProfile({required String name, required String bio}) async {
+    _upsert(await api.updateProfile(name: name, bio: bio));
+    _notify();
+  }
+
+  Future<void> changePassword(String current, String next) => api.changePassword(current, next);
+
   Future<List<User>> searchUsers(String q) async {
     final found = await api.users(query: q);
-    for (final u in found) {
-      users[u.id] = u;
-    }
-    return found;
+    return found.map(_upsert).toList();
   }
 
   /// Opens (or creates) the 1:1 conversation with [userId].
   Future<Conversation> openWith(String userId) async {
     final (c, peer) = await api.openConversation(userId);
-    users[peer.id] = peer;
+    _upsert(peer);
     _conversations.putIfAbsent(c.id, () => c);
     _notify();
     return _conversations[c.id]!;
@@ -191,6 +207,43 @@ class ChatStore extends ChangeNotifier {
     socket.send({'type': 'typing', 'conversationId': conversationId});
   }
 
+  // ---------- reactions, edits, deletes ----------
+
+  Future<void> react(Message m, String emoji) async {
+    if (m.isSystem || m.status != MessageStatus.sent) return;
+    _applyUpdate(await api.toggleReaction(m.id, emoji));
+  }
+
+  Future<void> edit(Message m, String text) async {
+    text = text.trim();
+    if (text.isEmpty || text == m.text) return;
+    _applyUpdate(await api.editMessage(m.id, text));
+  }
+
+  Future<void> delete(Message m) async => _applyUpdate(await api.deleteMessage(m.id));
+
+  /// Adds a local-only line to a conversation (command output, errors). It disappears on reload.
+  void addSystemLine(String conversationId, String text) {
+    (_messages[conversationId] ??= []).add(
+      Message(
+        id: 'sys${DateTime.now().microsecondsSinceEpoch}',
+        conversationId: conversationId,
+        senderId: Message.systemSender,
+        text: text,
+        createdAt: DateTime.now(),
+      ),
+    );
+    _notify();
+  }
+
+  void _applyUpdate(Message updated) {
+    final existing = _messages[updated.conversationId]?.where((x) => x.id == updated.id).firstOrNull;
+    existing?.applyFrom(updated);
+    final c = _conversations[updated.conversationId];
+    if (c?.lastMessage?.id == updated.id) c!.lastMessage!.applyFrom(updated);
+    _notify();
+  }
+
   void markRead(String conversationId) {
     final c = _conversations[conversationId];
     if (c != null && c.unread > 0) {
@@ -229,6 +282,11 @@ class ChatStore extends ChangeNotifier {
         }
         u.online = e['online'] as bool;
         u.lastSeen = DateTime.parse(e['lastSeen'] as String).toLocal();
+        _notify();
+      case 'message.updated':
+        _applyUpdate(Message.fromJson(e['message'] as Map<String, dynamic>));
+      case 'user.updated':
+        _upsert(User.fromJson(e['user'] as Map<String, dynamic>));
         _notify();
       case 'error':
         debugPrint('server error: ${e['error']}');

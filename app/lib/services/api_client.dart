@@ -52,6 +52,11 @@ class ApiClient {
     return body;
   }
 
+  Future<dynamic> _delete(String path) => _send(() => _http.delete(_uri(path), headers: _headers));
+
+  Future<dynamic> _patch(String path, Object body) =>
+      _send(() => _http.patch(_uri(path), headers: _headers, body: jsonEncode(body)));
+
   Future<dynamic> _get(String path, [Map<String, String>? query]) =>
       _send(() => _http.get(_uri(path, query), headers: _headers));
 
@@ -69,6 +74,12 @@ class ApiClient {
     final j = await _post('/api/auth/register', {'name': name, 'email': email, 'password': password});
     return (j['token'] as String, User.fromJson(j['user'] as Map<String, dynamic>));
   }
+
+  Future<User> updateProfile({required String name, required String bio}) async =>
+      User.fromJson(await _patch('/api/me', {'name': name, 'bio': bio}) as Map<String, dynamic>);
+
+  Future<void> changePassword(String current, String next) =>
+      _post('/api/me/password', {'current': current, 'next': next});
 
   Future<User> me() async => User.fromJson(await _get('/api/me') as Map<String, dynamic>);
 
@@ -92,6 +103,15 @@ class ApiClient {
         await _get('/api/conversations/$conversationId/messages', {'limit': '$limit', 'before': ?before}) as List;
     return list.map((e) => Message.fromJson(e as Map<String, dynamic>)).toList();
   }
+
+  Future<Message> toggleReaction(String messageId, String emoji) async =>
+      Message.fromJson(await _post('/api/messages/$messageId/reactions', {'emoji': emoji}) as Map<String, dynamic>);
+
+  Future<Message> editMessage(String messageId, String text) async =>
+      Message.fromJson(await _patch('/api/messages/$messageId', {'text': text}) as Map<String, dynamic>);
+
+  Future<Message> deleteMessage(String messageId) async =>
+      Message.fromJson(await _delete('/api/messages/$messageId') as Map<String, dynamic>);
 
   Future<Message> sendMessage(String conversationId, String text, String clientId) async {
     final j = await _post('/api/conversations/$conversationId/messages', {'text': text, 'clientId': clientId});

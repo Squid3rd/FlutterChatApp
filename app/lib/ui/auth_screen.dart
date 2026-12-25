@@ -1,10 +1,9 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
+import '../design/design.dart';
 import '../services/api_client.dart';
 import '../state/session.dart';
-import '../theme/app_theme.dart';
-import 'widgets.dart';
 
 class AuthScreen extends StatefulWidget {
   const AuthScreen({super.key});
@@ -36,7 +35,7 @@ class _AuthScreenState extends State<AuthScreen> {
     final password = _password.text;
     final name = _name.text.trim();
     String? err;
-    if (_register && name.isEmpty) err = 'กรุณาใส่ชื่อที่ต้องการแสดง';
+    if (_register && name.isEmpty) err = 'ต้องใส่ --name';
     if (!email.contains('@')) err ??= 'อีเมลไม่ถูกต้อง';
     if (password.length < 6) err ??= 'รหัสผ่านต้องมีอย่างน้อย 6 ตัวอักษร';
     if (err != null) {
@@ -67,123 +66,117 @@ class _AuthScreenState extends State<AuthScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final c = context.c;
+    final c = context.dev;
     return Scaffold(
-      body: SafeArea(
-        child: Center(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(24, 32, 24, 24),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 380),
-              child: AutofillGroup(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    const _Wordmark(),
-                    const SizedBox(height: 56),
-                    AnimatedSwitcher(
-                      duration: const Duration(milliseconds: 180),
-                      layoutBuilder: (cur, prev) => Stack(alignment: Alignment.topLeft, children: [...prev, ?cur]),
-                      child: Column(
-                        key: ValueKey(_register),
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            _register ? 'สร้างบัญชี' : 'ยินดีต้อนรับกลับ',
-                            style: const TextStyle(fontSize: 28, fontWeight: FontWeight.w600, letterSpacing: -0.4),
-                          ),
-                          const SizedBox(height: 6),
-                          Text(
-                            _register ? 'ใช้เวลาไม่ถึงนาที แล้วเริ่มคุยได้เลย' : 'เข้าสู่ระบบเพื่อคุยต่อ',
-                            style: TextStyle(fontSize: 15, color: c.muted),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 32),
-                    AnimatedSize(
-                      duration: const Duration(milliseconds: 220),
-                      curve: Curves.easeOutCubic,
-                      alignment: Alignment.topCenter,
-                      child: _register
-                          ? Padding(
-                              padding: const EdgeInsets.only(bottom: 10),
-                              child: InputField(
-                                controller: _name,
-                                hint: 'ชื่อที่แสดง',
-                                textInputAction: TextInputAction.next,
-                                autofillHints: const [AutofillHints.name],
+      body: DotGrid(
+        child: SafeArea(
+          child: Center(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(Space.lg),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 440),
+                child: DevWindow(
+                  title: _register ? 'aurora — register' : 'aurora — login',
+                  child: AutofillGroup(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        const _BootLog(),
+                        const SizedBox(height: Space.xl),
+                        Text.rich(
+                          TextSpan(
+                            style: const TextStyle(fontSize: TypeScale.display, fontWeight: FontWeight.w700),
+                            children: [
+                              TextSpan(
+                                text: '> ',
+                                style: TextStyle(color: c.accent),
                               ),
-                            )
-                          : const SizedBox(width: double.infinity),
-                    ),
-                    InputField(
-                      controller: _email,
-                      hint: 'อีเมล',
-                      keyboardType: TextInputType.emailAddress,
-                      textInputAction: TextInputAction.next,
-                      autofillHints: const [AutofillHints.email],
-                    ),
-                    const SizedBox(height: 10),
-                    InputField(
-                      controller: _password,
-                      hint: 'รหัสผ่าน',
-                      obscure: _obscure,
-                      textInputAction: TextInputAction.done,
-                      onSubmitted: (_) => _submit(),
-                      autofillHints: [_register ? AutofillHints.newPassword : AutofillHints.password],
-                      suffix: IconButton(
-                        onPressed: () => setState(() => _obscure = !_obscure),
-                        icon: Icon(
-                          _obscure ? Icons.visibility_outlined : Icons.visibility_off_outlined,
-                          color: c.faint,
-                          size: 19,
+                              TextSpan(text: _register ? 'create account' : 'sign in'),
+                            ],
+                          ),
                         ),
-                      ),
-                    ),
-                    AnimatedSize(
-                      duration: const Duration(milliseconds: 180),
-                      alignment: Alignment.topCenter,
-                      child: _error == null
-                          ? const SizedBox(width: double.infinity, height: 24)
-                          : Padding(
-                              padding: const EdgeInsets.fromLTRB(2, 12, 2, 16),
-                              child: Text(_error!, style: TextStyle(color: c.danger, fontSize: 13.5)),
-                            ),
-                    ),
-                    PrimaryButton(
-                      label: _register ? 'สร้างบัญชี' : 'เข้าสู่ระบบ',
-                      loading: _loading,
-                      onPressed: _submit,
-                    ),
-                    const SizedBox(height: 20),
-                    Center(
-                      child: Pressable(
-                        onTap: _toggle,
-                        child: Padding(
-                          padding: const EdgeInsets.all(8),
-                          child: Text.rich(
-                            TextSpan(
-                              style: TextStyle(fontSize: 14, color: c.muted),
-                              children: [
-                                TextSpan(text: _register ? 'มีบัญชีอยู่แล้ว? ' : 'ยังไม่มีบัญชี? '),
-                                TextSpan(
-                                  text: _register ? 'เข้าสู่ระบบ' : 'สมัครสมาชิก',
-                                  style: TextStyle(color: c.text, fontWeight: FontWeight.w600),
-                                ),
-                              ],
+                        const SizedBox(height: Space.xs),
+                        Text(
+                          _register ? 'สร้างบัญชีใหม่ แล้วเริ่มคุยได้ทันที' : 'เข้าสู่ระบบเพื่อคุยต่อ',
+                          style: TextStyle(fontSize: TypeScale.body, color: c.muted),
+                        ),
+                        const SizedBox(height: Space.xl),
+                        AnimatedSize(
+                          duration: Motion.of(context, Motion.base),
+                          curve: Motion.enter,
+                          alignment: Alignment.topCenter,
+                          child: _register
+                              ? Padding(
+                                  padding: const EdgeInsets.only(bottom: Space.lg),
+                                  child: DevField(
+                                    controller: _name,
+                                    label: '--name',
+                                    hint: 'ชื่อที่แสดง',
+                                    textInputAction: TextInputAction.next,
+                                    autofillHints: const [AutofillHints.name],
+                                    maxLength: 40,
+                                  ),
+                                )
+                              : const SizedBox(width: double.infinity),
+                        ),
+                        DevField(
+                          controller: _email,
+                          label: '--email',
+                          hint: 'you@example.com',
+                          keyboardType: TextInputType.emailAddress,
+                          textInputAction: TextInputAction.next,
+                          autofillHints: const [AutofillHints.email],
+                        ),
+                        const SizedBox(height: Space.lg),
+                        DevField(
+                          controller: _password,
+                          label: '--password',
+                          hint: '******',
+                          obscure: _obscure,
+                          textInputAction: TextInputAction.done,
+                          onSubmitted: (_) => _submit(),
+                          autofillHints: [_register ? AutofillHints.newPassword : AutofillHints.password],
+                          suffix: IconButton(
+                            tooltip: _obscure ? 'แสดงรหัสผ่าน' : 'ซ่อนรหัสผ่าน',
+                            onPressed: () => setState(() => _obscure = !_obscure),
+                            icon: Icon(
+                              _obscure ? Icons.visibility_outlined : Icons.visibility_off_outlined,
+                              color: c.comment,
+                              size: 18,
                             ),
                           ),
                         ),
-                      ),
+                        AnimatedSize(
+                          duration: Motion.of(context, Motion.fast),
+                          alignment: Alignment.topLeft,
+                          child: _error == null
+                              ? const SizedBox(width: double.infinity, height: Space.xl)
+                              : Padding(
+                                  padding: const EdgeInsets.symmetric(vertical: Space.lg),
+                                  child: Text(
+                                    'error: $_error',
+                                    style: TextStyle(color: c.danger, fontSize: TypeScale.small),
+                                  ),
+                                ),
+                        ),
+                        DevButton(
+                          label: _register ? 'create account' : 'login',
+                          trailing: '⏎',
+                          loading: _loading,
+                          onPressed: _submit,
+                          expand: true,
+                        ),
+                        const SizedBox(height: Space.lg),
+                        Center(
+                          child: DevButton(
+                            kind: DevButtonKind.ghost,
+                            label: _register ? 'มีบัญชีแล้ว? login' : 'ยังไม่มีบัญชี? register',
+                            onPressed: _toggle,
+                          ),
+                        ),
+                      ],
                     ),
-                    const SizedBox(height: 40),
-                    Text(
-                      apiBaseUrl,
-                      textAlign: TextAlign.center,
-                      style: TextStyle(color: c.faint, fontSize: 12),
-                    ),
-                  ],
+                  ),
                 ),
               ),
             ),
@@ -194,23 +187,71 @@ class _AuthScreenState extends State<AuthScreen> {
   }
 }
 
-class _Wordmark extends StatelessWidget {
-  const _Wordmark();
+/// A short boot sequence that types itself out — sets the tone before the form.
+class _BootLog extends StatelessWidget {
+  const _BootLog();
 
   @override
   Widget build(BuildContext context) {
-    final c = context.c;
-    return Row(
+    final c = context.dev;
+    final style = TextStyle(fontSize: TypeScale.small, color: c.comment, height: 1.6);
+    Widget line(String text, String status, int delayMs) => _Delayed(
+      delay: Duration(milliseconds: delayMs),
+      child: Row(
+        children: [
+          Expanded(child: Typewriter(text, style: style)),
+          Text(
+            status,
+            style: style.copyWith(color: c.accent, fontWeight: FontWeight.w700),
+          ),
+        ],
+      ),
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Container(
-          width: 28,
-          height: 28,
-          decoration: BoxDecoration(color: c.ink, borderRadius: BorderRadius.circular(8)),
-          child: Icon(Icons.chat_bubble_rounded, size: 14, color: c.onInk),
-        ),
-        const SizedBox(width: 10),
-        const Text('aurora', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600, letterSpacing: -0.3)),
+        line('booting aurora v1.0', 'ok', 0),
+        line('connecting ${apiBaseUrl.replaceFirst(RegExp('^https?://'), '')}', 'ok', 260),
+        line('loading session', 'ready', 520),
       ],
     );
   }
+}
+
+/// Shows [child] after [delay] (immediately when reduced motion is on).
+class _Delayed extends StatefulWidget {
+  const _Delayed({required this.delay, required this.child});
+  final Duration delay;
+  final Widget child;
+
+  @override
+  State<_Delayed> createState() => _DelayedState();
+}
+
+class _DelayedState extends State<_Delayed> {
+  bool _shown = false;
+  bool _scheduled = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_scheduled) return;
+    _scheduled = true;
+    final d = Motion.of(context, widget.delay);
+    if (d == Duration.zero) {
+      _shown = true;
+    } else {
+      Future.delayed(d, () {
+        if (mounted) setState(() => _shown = true);
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      // The key swap restarts the child's animations at reveal time; the invisible copy holds the layout.
+      KeyedSubtree(
+        key: ValueKey(_shown),
+        child: _shown ? widget.child : Opacity(opacity: 0, child: widget.child),
+      );
 }

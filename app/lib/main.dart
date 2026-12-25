@@ -6,7 +6,7 @@ import 'package:provider/provider.dart';
 import 'services/api_client.dart';
 import 'state/chat_store.dart';
 import 'state/session.dart';
-import 'theme/app_theme.dart';
+import 'design/design.dart';
 import 'ui/auth_screen.dart';
 import 'ui/home_screen.dart';
 
@@ -27,14 +27,16 @@ class AuroraApp extends StatelessWidget {
     return MaterialApp(
       title: 'Aurora Chat',
       debugShowCheckedModeBanner: false,
-      theme: buildTheme(Brightness.light),
-      darkTheme: buildTheme(Brightness.dark),
-      themeMode: ThemeMode.system,
+      theme: buildDevTheme(Brightness.light),
+      darkTheme: buildDevTheme(Brightness.dark),
+      // devchat is dark-first. Switch to ThemeMode.system to follow the OS (light tokens exist).
+      themeMode: ThemeMode.dark,
       // ChatStore lives above the Navigator so every route (chat screens, sheets) can reach it.
       builder: (context, child) {
         final session = context.watch<Session>();
-        final p = context.c;
-        final overlay = (context.isDark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark).copyWith(
+        final p = context.dev;
+        final dark = Theme.of(context).brightness == Brightness.dark;
+        final overlay = (dark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark).copyWith(
           statusBarColor: Colors.transparent,
           systemNavigationBarColor: p.bg,
         );

@@ -1,16 +1,20 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
+import '../chat/markup.dart';
+import '../design/design.dart';
 import '../models.dart';
 import '../services/api_client.dart';
 import '../state/chat_store.dart';
-import '../state/session.dart';
-import '../theme/app_theme.dart';
 import 'chat_screen.dart';
 import 'format.dart';
-import 'widgets.dart';
+import 'profile_screen.dart';
+
+/// `Mild Chanya` → `mild_chanya`, for prompt-style handles.
+String handleOf(String name) => name.trim().toLowerCase().replaceAll(RegExp(r'\s+'), '_');
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -39,7 +43,7 @@ class _HomeScreenState extends State<HomeScreen> {
       final c = await store.openWith(user.id);
       if (mounted) _openChat(c.id);
     } on ApiException catch (e) {
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.message)));
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('error: ${e.message}')));
     }
   }
 
@@ -47,16 +51,16 @@ class _HomeScreenState extends State<HomeScreen> {
     final user = await showModalBottomSheet<User>(
       context: context,
       isScrollControlled: true,
-      builder: (_) => const _NewChatSheet(),
+      builder: (_) => const _CommandPalette(),
     );
     if (user != null) await _chatWith(user);
   }
 
-  void _profile() => showModalBottomSheet<void>(context: context, builder: (_) => const _ProfileSheet());
+  void _profile() => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const ProfileScreen()));
 
   @override
   Widget build(BuildContext context) {
-    final c = context.c;
+    final c = context.dev;
     final store = context.watch<ChatStore>();
     final q = _query.toLowerCase();
     final convs = store.conversations.where((conv) {
@@ -66,75 +70,118 @@ class _HomeScreenState extends State<HomeScreen> {
           (conv.lastMessage?.text.toLowerCase().contains(q) ?? false);
     }).toList();
     final online = store.onlineUsers;
+    final host = apiBaseUrl.replaceFirst(RegExp('^https?://'), '');
 
-    return Scaffold(
-      body: SafeArea(
-        bottom: false,
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 720),
-            child: RefreshIndicator(
-              color: c.text,
-              backgroundColor: c.bg,
-              onRefresh: () => Future.wait([store.refreshConversations(), store.refreshUsers()]),
-              child: CustomScrollView(
-                physics: const AlwaysScrollableScrollPhysics(parent: BouncingScrollPhysics()),
-                slivers: [
-                  SliverToBoxAdapter(
-                    child: _Header(me: store.me, connected: store.connected, onNewChat: _newChat, onProfile: _profile),
-                  ),
-                  SliverToBoxAdapter(
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(20, 4, 20, 4),
-                      child: InputField(
-                        controller: _search,
-                        hint: 'ค้นหา',
-                        icon: Icons.search_rounded,
-                        height: 44,
-                        onChanged: (v) => setState(() => _query = v),
-                        suffix: _query.isEmpty
-                            ? null
-                            : IconButton(
-                                icon: Icon(Icons.close_rounded, color: c.faint, size: 18),
-                                onPressed: () => setState(() {
-                                  _search.clear();
-                                  _query = '';
-                                }),
-                              ),
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.keyK, control: true): _newChat,
+        const SingleActivator(LogicalKeyboardKey.keyK, meta: true): _newChat,
+      },
+      child: Focus(
+        autofocus: true,
+        child: Scaffold(
+          bottomNavigationBar: DevStatusBar(
+            items: [
+              store.connected
+                  ? StatusItem(
+                      'connected',
+                      color: c.accent,
+                      leading: _Dot(color: c.accent),
+                    )
+                  : StatusItem(
+                      'reconnecting…',
+                      color: c.string,
+                      leading: BrailleSpinner(color: c.string, size: 11),
+                    ),
+              StatusItem('ws://$host'),
+              StatusItem('${store.conversations.length} chats'),
+              StatusItem('${online.length} online'),
+              const StatusItem('Ctrl+K new chat'),
+            ],
+          ),
+          body: SafeArea(
+            bottom: false,
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 760),
+                child: RefreshIndicator(
+                  color: c.accent,
+                  backgroundColor: c.panel,
+                  onRefresh: () => Future.wait([store.refreshConversations(), store.refreshUsers()]),
+                  child: CustomScrollView(
+                    physics: const AlwaysScrollableScrollPhysics(parent: BouncingScrollPhysics()),
+                    slivers: [
+                      SliverToBoxAdapter(
+                        child: _Header(me: store.me, onNewChat: _newChat, onProfile: _profile),
                       ),
-                    ),
-                  ),
-                  if (online.isNotEmpty && q.isEmpty) ...[
-                    const SliverToBoxAdapter(child: _Label('ออนไลน์')),
-                    SliverToBoxAdapter(
-                      child: _OnlineStrip(users: online, onTap: _chatWith),
-                    ),
-                  ],
-                  const SliverToBoxAdapter(child: _Label('ข้อความ')),
-                  if (store.loadingConversations)
-                    const SliverFillRemaining(
-                      hasScrollBody: false,
-                      child: Center(child: SizedBox.square(dimension: 20, child: CircularProgressIndicator())),
-                    )
-                  else if (convs.isEmpty)
-                    SliverFillRemaining(
-                      hasScrollBody: false,
-                      child: _EmptyState(searching: q.isNotEmpty, onNewChat: _newChat),
-                    )
-                  else
-                    SliverPadding(
-                      padding: const EdgeInsets.fromLTRB(8, 0, 8, 40),
-                      sliver: SliverList.builder(
-                        itemCount: convs.length,
-                        itemBuilder: (context, i) => _ConversationTile(
-                          key: ValueKey(convs[i].id),
-                          store: store,
-                          conversation: convs[i],
-                          onTap: () => _openChat(convs[i].id),
+                      SliverToBoxAdapter(
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(Space.lg, 0, Space.lg, Space.sm),
+                          child: DevField(
+                            controller: _search,
+                            prompt: 'grep',
+                            hint: 'ค้นหาแชท',
+                            onChanged: (v) => setState(() => _query = v),
+                          ),
                         ),
                       ),
-                    ),
-                ],
+                      if (online.isNotEmpty && q.isEmpty) ...[
+                        SliverToBoxAdapter(
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(Space.lg, Space.lg, Space.lg, Space.sm),
+                            child: CommentLabel('online', trailing: '(${online.length})'),
+                          ),
+                        ),
+                        SliverToBoxAdapter(
+                          child: _OnlineStrip(users: online, onTap: _chatWith),
+                        ),
+                      ],
+                      SliverToBoxAdapter(
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(Space.lg, Space.xl, Space.lg, Space.xs),
+                          child: CommentLabel('conversations', trailing: '(${convs.length})'),
+                        ),
+                      ),
+                      if (store.loadingConversations)
+                        SliverFillRemaining(
+                          hasScrollBody: false,
+                          child: Center(
+                            child: BrailleSpinner(color: c.accent, size: TypeScale.title),
+                          ),
+                        )
+                      else if (convs.isEmpty)
+                        SliverFillRemaining(
+                          hasScrollBody: false,
+                          child: Padding(
+                            padding: const EdgeInsets.all(Space.xl),
+                            child: Align(
+                              alignment: const Alignment(-1, -0.4),
+                              child: q.isNotEmpty
+                                  ? TerminalNote(command: 'grep "$_query" ~/chats', lines: const ['ไม่พบผลลัพธ์'])
+                                  : TerminalNote(
+                                      command: 'ls ~/chats',
+                                      lines: const ['total 0', 'ยังไม่มีแชท ลองเริ่มคุยกับใครสักคน'],
+                                      action: DevButton(label: 'new chat', trailing: 'Ctrl K', onPressed: _newChat),
+                                    ),
+                            ),
+                          ),
+                        )
+                      else
+                        SliverPadding(
+                          padding: const EdgeInsets.fromLTRB(Space.sm, 0, Space.sm, Space.xxl),
+                          sliver: SliverList.builder(
+                            itemCount: convs.length,
+                            itemBuilder: (context, i) => _ConversationRow(
+                              key: ValueKey(convs[i].id),
+                              store: store,
+                              conversation: convs[i],
+                              onTap: () => _openChat(convs[i].id),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
               ),
             ),
           ),
@@ -144,65 +191,99 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 }
 
+class _Dot extends StatelessWidget {
+  const _Dot({required this.color});
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    width: 7,
+    height: 7,
+    decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+  );
+}
+
 class _Header extends StatelessWidget {
-  const _Header({required this.me, required this.connected, required this.onNewChat, required this.onProfile});
+  const _Header({required this.me, required this.onNewChat, required this.onProfile});
   final User me;
-  final bool connected;
   final VoidCallback onNewChat;
   final VoidCallback onProfile;
 
   @override
   Widget build(BuildContext context) {
-    final c = context.c;
+    final c = context.dev;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 18, 16, 14),
+      padding: const EdgeInsets.fromLTRB(Space.lg, Space.xl, Space.md, Space.lg),
       child: Row(
         children: [
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text(
-                  'แชท',
-                  style: TextStyle(fontSize: 28, fontWeight: FontWeight.w600, letterSpacing: -0.4, height: 1.2),
-                ),
-                AnimatedSize(
-                  duration: const Duration(milliseconds: 200),
-                  alignment: Alignment.topLeft,
-                  child: connected
-                      ? const SizedBox(width: double.infinity)
-                      : Padding(
-                          padding: const EdgeInsets.only(top: 2),
-                          child: Text('กำลังเชื่อมต่อ…', style: TextStyle(fontSize: 13, color: c.muted)),
+                Row(
+                  children: [
+                    Flexible(
+                      child: Text.rich(
+                        TextSpan(
+                          style: const TextStyle(fontSize: TypeScale.small),
+                          children: [
+                            TextSpan(
+                              text: '${handleOf(me.name)}@aurora',
+                              style: TextStyle(color: c.accent),
+                            ),
+                            TextSpan(
+                              text: ':',
+                              style: TextStyle(color: c.comment),
+                            ),
+                            TextSpan(
+                              text: '~/chats',
+                              style: TextStyle(color: c.keyword),
+                            ),
+                            TextSpan(
+                              text: ' \$ ',
+                              style: TextStyle(color: c.comment),
+                            ),
+                          ],
                         ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    const BlinkCursor(width: 7, height: 14),
+                  ],
+                ),
+                const SizedBox(height: Space.xs),
+                const Text(
+                  'chats',
+                  style: TextStyle(fontSize: TypeScale.display, fontWeight: FontWeight.w800, letterSpacing: -0.5),
                 ),
               ],
             ),
           ),
-          IconCircle(icon: Icons.edit_outlined, onTap: onNewChat, tooltip: 'แชทใหม่'),
-          const SizedBox(width: 10),
-          Pressable(
-            onTap: onProfile,
-            child: Avatar(user: me, size: 38, showOnline: false),
+          Tooltip(
+            message: 'แชทใหม่ (Ctrl+K)',
+            child: DevButton(kind: DevButtonKind.ghost, label: '+ new', onPressed: onNewChat),
+          ),
+          const SizedBox(width: Space.sm),
+          Tooltip(
+            message: 'โปรไฟล์',
+            child: DevPressable(
+              onTap: onProfile,
+              semanticLabel: 'โปรไฟล์',
+              builder: (context, s) => AnimatedScale(
+                scale: s.pressed ? 0.92 : (s.active ? 1.06 : 1),
+                duration: Motion.of(context, Motion.fast),
+                child: Hero(
+                  tag: 'me-avatar',
+                  child: Identicon(user: me, size: 40, showOnline: false),
+                ),
+              ),
+            ),
           ),
         ],
       ),
     );
   }
-}
-
-class _Label extends StatelessWidget {
-  const _Label(this.text);
-  final String text;
-
-  @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.fromLTRB(20, 22, 20, 8),
-    child: Text(
-      text,
-      style: TextStyle(color: context.c.muted, fontSize: 13, fontWeight: FontWeight.w500),
-    ),
-  );
 }
 
 class _OnlineStrip extends StatelessWidget {
@@ -212,28 +293,34 @@ class _OnlineStrip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final c = context.dev;
     return SizedBox(
-      height: 82,
+      height: 40,
       child: ListView.separated(
         scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 18),
+        padding: const EdgeInsets.symmetric(horizontal: Space.lg),
         itemCount: users.length,
-        separatorBuilder: (_, _) => const SizedBox(width: 6),
+        separatorBuilder: (_, _) => const SizedBox(width: Space.sm),
         itemBuilder: (context, i) {
           final u = users[i];
-          return Pressable(
+          return DevPressable(
             onTap: () => onTap(u),
-            child: SizedBox(
-              width: 62,
-              child: Column(
+            semanticLabel: 'แชทกับ ${u.name}',
+            builder: (context, s) => AnimatedContainer(
+              duration: Motion.of(context, Motion.fast),
+              padding: const EdgeInsets.fromLTRB(6, 6, Space.md, 6),
+              decoration: BoxDecoration(
+                color: s.active ? c.panelHi : c.panel,
+                borderRadius: BorderRadius.circular(Radii.md),
+                border: Border.all(color: s.active ? context.handleColor(u.id) : c.line),
+              ),
+              child: Row(
                 children: [
-                  Avatar(user: u, size: 50),
-                  const SizedBox(height: 6),
+                  Identicon(user: u, size: 26),
+                  const SizedBox(width: Space.sm),
                   Text(
-                    u.name.split(' ').first,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 12, color: context.c.muted),
+                    '@${handleOf(u.name)}',
+                    style: TextStyle(fontSize: TypeScale.small, color: context.handleColor(u.id)),
                   ),
                 ],
               ),
@@ -245,15 +332,15 @@ class _OnlineStrip extends StatelessWidget {
   }
 }
 
-class _ConversationTile extends StatelessWidget {
-  const _ConversationTile({super.key, required this.store, required this.conversation, required this.onTap});
+class _ConversationRow extends StatelessWidget {
+  const _ConversationRow({super.key, required this.store, required this.conversation, required this.onTap});
   final ChatStore store;
   final Conversation conversation;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
-    final c = context.c;
+    final c = context.dev;
     final conv = conversation;
     final peer = store.user(conv.peerId);
     if (peer == null) return const SizedBox.shrink();
@@ -263,130 +350,114 @@ class _ConversationTile extends StatelessWidget {
     final unread = conv.unread > 0;
     final seen = mine && conv.peerLastRead != null && !conv.peerLastRead!.isBefore(last.createdAt);
 
-    return Pressable(
+    return DevRow(
       onTap: onTap,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-        child: Row(
-          children: [
-            Avatar(user: peer, size: 48),
-            const SizedBox(width: 14),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          peer.name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(fontSize: 15.5, fontWeight: unread ? FontWeight.w700 : FontWeight.w600),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Text(
-                        listTime(last.createdAt),
-                        style: TextStyle(fontSize: 12.5, color: unread ? c.text : c.faint),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 3),
-                  Row(
-                    children: [
-                      if (mine && !typing) ...[
-                        Icon(seen ? Icons.done_all_rounded : Icons.done_rounded, size: 15, color: c.faint),
-                        const SizedBox(width: 4),
-                      ],
-                      Expanded(
-                        child: typing
-                            ? Text('กำลังพิมพ์…', style: TextStyle(color: c.muted, fontSize: 14))
-                            : Text(
-                                last.text,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 14,
-                                  color: unread ? c.text : c.muted,
-                                  fontWeight: unread ? FontWeight.w500 : FontWeight.w400,
-                                ),
-                              ),
-                      ),
-                      if (unread) ...[
-                        const SizedBox(width: 8),
-                        Container(
-                          constraints: const BoxConstraints(minWidth: 20),
-                          height: 20,
-                          padding: const EdgeInsets.symmetric(horizontal: 6),
-                          alignment: Alignment.center,
-                          decoration: BoxDecoration(color: c.ink, borderRadius: BorderRadius.circular(10)),
-                          child: Text(
-                            conv.unread > 99 ? '99+' : '${conv.unread}',
-                            style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: c.onInk, height: 1),
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _EmptyState extends StatelessWidget {
-  const _EmptyState({required this.searching, required this.onNewChat});
-  final bool searching;
-  final VoidCallback onNewChat;
-
-  @override
-  Widget build(BuildContext context) {
-    final c = context.c;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(40, 0, 40, 120),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
+      semanticLabel: 'แชทกับ ${peer.name}',
+      child: Row(
         children: [
-          Text(
-            searching ? 'ไม่พบผลลัพธ์' : 'ยังไม่มีข้อความ',
-            style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
+          Hero(
+            tag: 'avatar-${peer.id}',
+            child: Identicon(user: peer, size: 42),
           ),
-          const SizedBox(height: 6),
-          Text(
-            searching ? 'ลองค้นหาด้วยคำอื่น' : 'เริ่มบทสนทนาแรกกับเพื่อนของคุณ',
-            textAlign: TextAlign.center,
-            style: TextStyle(color: c.muted, fontSize: 14),
-          ),
-          if (!searching) ...[
-            const SizedBox(height: 20),
-            SizedBox(
-              width: 180,
-              child: PrimaryButton(label: 'แชทใหม่', onPressed: onNewChat),
+          const SizedBox(width: Space.md),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        peer.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: TypeScale.bodyLg,
+                          fontWeight: unread ? FontWeight.w800 : FontWeight.w600,
+                          color: context.handleColor(peer.id),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: Space.sm),
+                    Text(
+                      listTime(last.createdAt),
+                      style: TextStyle(fontSize: TypeScale.caption, color: unread ? c.text : c.comment),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: Space.xs),
+                Row(
+                  children: [
+                    Expanded(
+                      child: typing
+                          ? Row(
+                              children: [
+                                BrailleSpinner(color: c.accent, size: TypeScale.small),
+                                const SizedBox(width: 6),
+                                Text(
+                                  'typing…',
+                                  style: TextStyle(fontSize: TypeScale.small, color: c.accent),
+                                ),
+                              ],
+                            )
+                          : Text.rich(
+                              TextSpan(
+                                style: TextStyle(fontSize: TypeScale.small, color: unread ? c.text : c.muted),
+                                children: [
+                                  TextSpan(
+                                    text: mine ? 'you› ' : '› ',
+                                    style: TextStyle(color: mine ? c.accent : c.comment),
+                                  ),
+                                  TextSpan(
+                                    text: last.deleted ? '// message deleted' : previewText(last.text),
+                                    style: last.deleted
+                                        ? TextStyle(color: c.comment, fontStyle: FontStyle.italic)
+                                        : null,
+                                  ),
+                                ],
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                    ),
+                    const SizedBox(width: Space.sm),
+                    if (unread)
+                      DevTag(conv.unread > 99 ? '99+' : '${conv.unread}')
+                    else if (mine)
+                      Text(
+                        seen ? '✓✓' : '✓',
+                        style: TextStyle(fontSize: TypeScale.small, color: seen ? c.accent : c.comment),
+                      ),
+                  ],
+                ),
+              ],
             ),
-          ],
+          ),
         ],
       ),
     );
   }
 }
 
-class _NewChatSheet extends StatefulWidget {
-  const _NewChatSheet();
-
-  @override
-  State<_NewChatSheet> createState() => _NewChatSheetState();
+class _NextIntent extends Intent {
+  const _NextIntent(this.delta);
+  final int delta;
 }
 
-class _NewChatSheetState extends State<_NewChatSheet> {
+/// Ctrl+K command palette for starting a chat. Arrow keys move, Enter opens.
+class _CommandPalette extends StatefulWidget {
+  const _CommandPalette();
+
+  @override
+  State<_CommandPalette> createState() => _CommandPaletteState();
+}
+
+class _CommandPaletteState extends State<_CommandPalette> {
   final _q = TextEditingController();
   Timer? _debounce;
   List<User>? _results;
   String? _error;
+  int _sel = 0;
 
   @override
   void initState() {
@@ -408,6 +479,7 @@ class _NewChatSheetState extends State<_NewChatSheet> {
         setState(() {
           _results = r;
           _error = null;
+          _sel = 0;
         });
       }
     } on ApiException catch (e) {
@@ -415,135 +487,133 @@ class _NewChatSheetState extends State<_NewChatSheet> {
     }
   }
 
+  void _pick() {
+    final r = _results;
+    if (r != null && r.isNotEmpty) Navigator.pop(context, r[_sel.clamp(0, r.length - 1)]);
+  }
+
   @override
   Widget build(BuildContext context) {
-    final c = context.c;
+    final c = context.dev;
     final results = _results;
     return Padding(
       padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
       child: SizedBox(
-        height: MediaQuery.sizeOf(context).height * 0.75,
+        height: MediaQuery.sizeOf(context).height * 0.7,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            const Padding(
-              padding: EdgeInsets.fromLTRB(20, 0, 20, 14),
-              child: Text('แชทใหม่', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
-            ),
             Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 20),
-              child: InputField(
-                controller: _q,
-                hint: 'ค้นหาชื่อหรืออีเมล',
-                icon: Icons.search_rounded,
-                height: 44,
-                onChanged: (v) {
-                  _debounce?.cancel();
-                  _debounce = Timer(const Duration(milliseconds: 300), () => _run(v.trim()));
-                },
+              padding: const EdgeInsets.fromLTRB(Space.lg, Space.lg, Space.lg, Space.md),
+              child: Row(
+                children: [
+                  const Expanded(child: CommentLabel('new chat', trailing: '↑↓ เลือก · ⏎ เปิด · esc ปิด')),
+                  IconButton(
+                    tooltip: 'ปิด',
+                    onPressed: () => Navigator.pop(context),
+                    icon: Icon(Icons.close, size: 18, color: c.comment),
+                  ),
+                ],
               ),
             ),
-            const SizedBox(height: 8),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: Space.lg),
+              child: Shortcuts(
+                shortcuts: const {
+                  SingleActivator(LogicalKeyboardKey.arrowDown): _NextIntent(1),
+                  SingleActivator(LogicalKeyboardKey.arrowUp): _NextIntent(-1),
+                },
+                child: Actions(
+                  actions: {
+                    _NextIntent: CallbackAction<_NextIntent>(
+                      onInvoke: (i) {
+                        final n = _results?.length ?? 0;
+                        if (n > 0) setState(() => _sel = (_sel + i.delta) % n);
+                        return null;
+                      },
+                    ),
+                  },
+                  child: DevField(
+                    controller: _q,
+                    prompt: '>',
+                    hint: 'พิมพ์ชื่อหรืออีเมล',
+                    autofocus: true,
+                    textInputAction: TextInputAction.go,
+                    onSubmitted: (_) => _pick(),
+                    onChanged: (v) {
+                      _debounce?.cancel();
+                      _debounce = Timer(const Duration(milliseconds: 250), () => _run(v.trim()));
+                    },
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: Space.sm),
             Expanded(
               child: _error != null
-                  ? Center(
-                      child: Text(_error!, style: TextStyle(color: c.danger)),
+                  ? Padding(
+                      padding: const EdgeInsets.all(Space.lg),
+                      child: Text('error: $_error', style: TextStyle(color: c.danger)),
                     )
                   : results == null
-                  ? const Center(child: SizedBox.square(dimension: 20, child: CircularProgressIndicator()))
+                  ? Center(child: BrailleSpinner(color: c.accent))
                   : results.isEmpty
-                  ? Center(
-                      child: Text('ยังไม่มีผู้ใช้อื่นในระบบ', style: TextStyle(color: c.muted)),
+                  ? const Padding(
+                      padding: EdgeInsets.all(Space.lg),
+                      child: TerminalNote(command: 'who', lines: ['ไม่พบผู้ใช้']),
                     )
                   : ListView.builder(
-                      padding: const EdgeInsets.fromLTRB(8, 4, 8, 20),
+                      padding: const EdgeInsets.fromLTRB(Space.sm, 0, Space.sm, Space.xl),
                       itemCount: results.length,
                       itemBuilder: (context, i) {
                         final u = results[i];
-                        return Pressable(
-                          onTap: () => Navigator.pop(context, u),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                        final selected = i == _sel;
+                        return AnimatedContainer(
+                          duration: Motion.of(context, Motion.fast),
+                          decoration: BoxDecoration(
+                            color: selected ? c.panelHi : Colors.transparent,
+                            borderRadius: BorderRadius.circular(Radii.md),
+                          ),
+                          child: DevRow(
+                            onTap: () => Navigator.pop(context, u),
+                            semanticLabel: 'แชทกับ ${u.name}',
                             child: Row(
                               children: [
-                                Avatar(user: u, size: 40),
-                                const SizedBox(width: 14),
+                                Identicon(user: u, size: 34),
+                                const SizedBox(width: Space.md),
                                 Expanded(
                                   child: Column(
                                     crossAxisAlignment: CrossAxisAlignment.start,
                                     children: [
-                                      Text(u.name, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
                                       Text(
-                                        u.online ? 'ออนไลน์' : u.email,
-                                        style: TextStyle(fontSize: 13, color: c.muted),
+                                        u.name,
+                                        style: TextStyle(
+                                          fontSize: TypeScale.body,
+                                          fontWeight: FontWeight.w700,
+                                          color: context.handleColor(u.id),
+                                        ),
+                                      ),
+                                      Text(
+                                        u.bio.isNotEmpty ? '// ${u.bio}' : u.email,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(fontSize: TypeScale.small, color: c.comment),
                                       ),
                                     ],
                                   ),
                                 ),
+                                if (u.online)
+                                  Text(
+                                    'online',
+                                    style: TextStyle(fontSize: TypeScale.caption, color: c.accent),
+                                  ),
+                                if (selected) ...[const SizedBox(width: Space.sm), const Kbd('⏎')],
                               ],
                             ),
                           ),
                         );
                       },
                     ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _ProfileSheet extends StatelessWidget {
-  const _ProfileSheet();
-
-  @override
-  Widget build(BuildContext context) {
-    final c = context.c;
-    final me = context.read<ChatStore>().me;
-    return SafeArea(
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
-              children: [
-                Avatar(user: me, size: 52, showOnline: false),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(me.name, style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
-                      Text(me.email, style: TextStyle(color: c.muted, fontSize: 14)),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 20),
-            Divider(height: 1, color: c.border),
-            Pressable(
-              onTap: () {
-                final session = context.read<Session>();
-                Navigator.of(context).popUntil((r) => r.isFirst);
-                session.logout();
-              },
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 16),
-                child: Row(
-                  children: [
-                    Icon(Icons.logout_rounded, size: 20, color: c.danger),
-                    const SizedBox(width: 12),
-                    Text(
-                      'ออกจากระบบ',
-                      style: TextStyle(color: c.danger, fontSize: 15, fontWeight: FontWeight.w500),
-                    ),
-                  ],
-                ),
-              ),
             ),
           ],
         ),

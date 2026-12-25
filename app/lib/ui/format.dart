@@ -16,9 +16,10 @@ String listTime(DateTime t) {
 /// Label for the date separators inside a chat.
 String dayLabel(DateTime t) {
   final now = DateTime.now();
-  if (_sameDay(t, now)) return 'วันนี้';
-  if (_sameDay(t, now.subtract(const Duration(days: 1)))) return 'เมื่อวาน';
-  return DateFormat('EEEE d MMMM', 'th').format(t);
+  final iso = DateFormat('yyyy-MM-dd').format(t);
+  if (_sameDay(t, now)) return '$iso · วันนี้';
+  if (_sameDay(t, now.subtract(const Duration(days: 1)))) return '$iso · เมื่อวาน';
+  return '$iso · ${DateFormat.EEEE('th').format(t)}';
 }
 
 String lastSeen(DateTime t) {
