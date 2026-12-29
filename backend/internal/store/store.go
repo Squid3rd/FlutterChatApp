@@ -60,9 +60,16 @@ type Conversation struct {
 	LastRead  map[string]time.Time `bson:"lastRead"`
 	CreatedAt time.Time            `bson:"createdAt"`
 	UpdatedAt time.Time            `bson:"updatedAt"`
+
+	// Groups only.
+	Group      bool            `bson:"group,omitempty"`
+	Name       string          `bson:"name,omitempty"`
+	OwnerID    bson.ObjectID   `bson:"ownerId,omitempty"`
+	InviteCode string          `bson:"inviteCode,omitempty"`
+	Former     []bson.ObjectID `bson:"former,omitempty"` // left or removed; needed to name old messages
 }
 
-// Peer returns the participant that is not uid.
+// Peer returns the participant that is not uid. Only meaningful for 1:1 conversations.
 func (c *Conversation) Peer(uid bson.ObjectID) bson.ObjectID {
 	for _, p := range c.Participants {
 		if p != uid {
@@ -115,6 +122,8 @@ func (s *Store) ensureIndexes(ctx context.Context) error {
 	if _, err := s.convs.Indexes().CreateMany(ctx, []mongo.IndexModel{
 		{Keys: bson.D{{Key: "key", Value: 1}}, Options: options.Index().SetUnique(true)},
 		{Keys: bson.D{{Key: "participants", Value: 1}, {Key: "updatedAt", Value: -1}}},
+		{Keys: bson.D{{Key: "inviteCode", Value: 1}}, Options: options.Index().SetUnique(true).
+			SetPartialFilterExpression(bson.M{"inviteCode": bson.M{"$exists": true}})},
 	}); err != nil {
 		return err
 	}
@@ -176,12 +185,15 @@ func (s *Store) UsersByIDs(ctx context.Context, ids []bson.ObjectID) (map[bson.O
 	return out, nil
 }
 
-// SearchUsers finds users by name or email (case-insensitive), excluding one id.
+// SearchUsers finds users by part of their name or by their exact email, excluding one id.
+// Partial email matches would let anyone discover addresses piece by piece.
 func (s *Store) SearchUsers(ctx context.Context, q string, exclude bson.ObjectID, limit int64) ([]User, error) {
-	filter := bson.M{"_id": bson.M{"$ne": exclude}}
-	if q = strings.TrimSpace(q); q != "" {
-		rx := bson.Regex{Pattern: regexp.QuoteMeta(q), Options: "i"}
-		filter["$or"] = bson.A{bson.M{"name": rx}, bson.M{"email": rx}}
+	filter := bson.M{
+		"_id": bson.M{"$ne": exclude},
+		"$or": bson.A{
+			bson.M{"name": bson.Regex{Pattern: regexp.QuoteMeta(q), Options: "i"}},
+			bson.M{"email": strings.ToLower(q)},
+		},
 	}
 	cur, err := s.users.Find(ctx, filter,
 		options.Find().SetSort(bson.D{{Key: "name", Value: 1}}).SetLimit(limit))
@@ -249,10 +261,18 @@ func (s *Store) ConversationByID(ctx context.Context, id bson.ObjectID) (*Conver
 	return &c, err
 }
 
-// ConversationsFor lists conversations of uid that have at least one message, newest first.
+// visibleTo matches uid's groups, and 1:1 chats once they have a message.
+func visibleTo(uid bson.ObjectID) bson.M {
+	return bson.M{"participants": uid, "$or": bson.A{
+		bson.M{"group": true},
+		bson.M{"lastMessage": bson.M{"$exists": true}},
+	}}
+}
+
+// ConversationsFor lists the conversations visible to uid, newest first.
 func (s *Store) ConversationsFor(ctx context.Context, uid bson.ObjectID) ([]Conversation, error) {
 	cur, err := s.convs.Find(ctx,
-		bson.M{"participants": uid, "lastMessage": bson.M{"$exists": true}},
+		visibleTo(uid),
 		options.Find().SetSort(bson.D{{Key: "updatedAt", Value: -1}}).SetLimit(200))
 	if err != nil {
 		return nil, err
@@ -348,7 +368,13 @@ func (s *Store) ToggleReaction(ctx context.Context, m *Message, uid bson.ObjectI
 			return out, err
 		}
 		// Drop the empty list so the emoji disappears from the message.
-		return s.updateMessage(ctx, bson.M{"_id": m.ID}, bson.M{"$unset": bson.M{field: ""}})
+		// Only while it is still empty: someone may have added the same emoji meanwhile.
+		cleaned, err := s.updateMessage(ctx,
+			bson.M{"_id": m.ID, field: bson.M{"$size": 0}}, bson.M{"$unset": bson.M{field: ""}})
+		if errors.Is(err, ErrConflict) {
+			return s.MessageByID(ctx, m.ID)
+		}
+		return cleaned, err
 	}
 	return s.updateMessage(ctx, bson.M{"_id": m.ID}, bson.M{"$addToSet": bson.M{field: uid}})
 }

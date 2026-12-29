@@ -2,12 +2,15 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/mail"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -27,10 +30,19 @@ type Server struct {
 	store *store.Store
 	auth  *auth.Auth
 	hub   *realtime.Hub
+
+	loginByAccount *limiter // client address + email
+	loginByAddr    *limiter // client address, against trying many emails
+	passwordByUser *limiter
 }
 
 func New(st *store.Store, a *auth.Auth, hub *realtime.Hub) *Server {
-	return &Server{store: st, auth: a, hub: hub}
+	return &Server{
+		store: st, auth: a, hub: hub,
+		loginByAccount: newLimiter(10, 15*time.Minute),
+		loginByAddr:    newLimiter(100, 15*time.Minute),
+		passwordByUser: newLimiter(10, 15*time.Minute),
+	}
 }
 
 func (s *Server) Routes() http.Handler {
@@ -49,6 +61,11 @@ func (s *Server) Routes() http.Handler {
 	mux.Handle("GET /api/conversations/{id}/messages", s.requireAuth(s.listMessages))
 	mux.Handle("POST /api/conversations/{id}/messages", s.requireAuth(s.postMessage))
 	mux.Handle("POST /api/conversations/{id}/read", s.requireAuth(s.markRead))
+	mux.Handle("POST /api/groups", s.requireAuth(s.createGroup))
+	mux.Handle("POST /api/invites/preview", s.requireAuth(s.previewInvite))
+	mux.Handle("POST /api/invites/join", s.requireAuth(s.joinInvite))
+	mux.Handle("POST /api/conversations/{id}/invite", s.requireAuth(s.resetInvite))
+	mux.Handle("DELETE /api/conversations/{id}/members/{userId}", s.requireAuth(s.removeMember))
 	mux.Handle("POST /api/messages/{id}/reactions", s.requireAuth(s.react))
 	mux.Handle("PATCH /api/messages/{id}", s.requireAuth(s.editMessage))
 	mux.Handle("DELETE /api/messages/{id}", s.requireAuth(s.deleteMessage))
@@ -104,16 +121,55 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
-	u, err := s.store.UserByEmail(r.Context(), strings.ToLower(strings.TrimSpace(in.Email)))
+	email := strings.ToLower(strings.TrimSpace(in.Email))
+	if len(email) > 254 { // longer than any valid address; don't keep it as a limiter key
+		writeError(w, http.StatusUnauthorized, "wrong email or password")
+		return
+	}
+	addr := clientAddr(r)
+	account := addr + " " + email
+	if !s.loginByAddr.take(addr) {
+		tooMany(w)
+		return
+	}
+	if !s.loginByAccount.take(account) {
+		// Hammering one blocked account must not use up the budget of everyone behind this address.
+		s.loginByAddr.refund(addr)
+		tooMany(w)
+		return
+	}
+	u, err := s.store.UserByEmail(r.Context(), email)
 	if errors.Is(err, store.ErrNotFound) || (err == nil && !auth.CheckPassword(u.PasswordHash, in.Password)) {
 		writeError(w, http.StatusUnauthorized, "wrong email or password")
 		return
 	}
+	s.loginByAddr.refund(addr)
 	if err != nil {
+		s.loginByAccount.refund(account)
 		s.internal(w, err)
 		return
 	}
+	s.loginByAccount.clear(account)
 	s.respondWithToken(w, http.StatusOK, *u)
+}
+
+// clientAddr identifies the peer for rate limiting. IPv6 is cut to its /64, since one host usually
+// controls all of it. X-Forwarded-For is ignored on purpose: clients can forge it.
+func clientAddr(r *http.Request) string {
+	ap, err := netip.ParseAddrPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	ip := ap.Addr().Unmap().WithZone("")
+	if ip.Is6() {
+		return netip.PrefixFrom(ip, 64).Masked().String()
+	}
+	return ip.String()
+}
+
+func tooMany(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "900")
+	writeError(w, http.StatusTooManyRequests, "too many attempts, try again in 15 minutes")
 }
 
 func (s *Server) respondWithToken(w http.ResponseWriter, status int, u store.User) {
@@ -122,7 +178,7 @@ func (s *Server) respondWithToken(w http.ResponseWriter, status int, u store.Use
 		s.internal(w, err)
 		return
 	}
-	writeJSON(w, status, authResponse{Token: token, User: s.toUser(u)})
+	writeJSON(w, status, authResponse{Token: token, User: s.toSelf(u)})
 }
 
 func (s *Server) me(w http.ResponseWriter, r *http.Request, uid bson.ObjectID) {
@@ -135,10 +191,10 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request, uid bson.ObjectID) {
 		s.internal(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, s.toUser(*u))
+	writeJSON(w, http.StatusOK, s.toSelf(*u))
 }
 
-// updateMe edits the caller's name/bio and tells everyone else about it.
+// updateMe edits the caller's name/bio and tells their contacts about it.
 func (s *Server) updateMe(w http.ResponseWriter, r *http.Request, uid bson.ObjectID) {
 	var in struct {
 		Name *string `json:"name"`
@@ -176,9 +232,8 @@ func (s *Server) updateMe(w http.ResponseWriter, r *http.Request, uid bson.Objec
 		s.internal(w, err)
 		return
 	}
-	dto := s.toUser(*u)
-	s.hub.Broadcast(userUpdatedEvent{Type: "user.updated", User: dto}, "")
-	writeJSON(w, http.StatusOK, dto)
+	s.sendToContacts(r.Context(), uid, userUpdatedEvent{Type: "user.updated", User: s.toUser(*u)}, true)
+	writeJSON(w, http.StatusOK, s.toSelf(*u))
 }
 
 func (s *Server) changePassword(w http.ResponseWriter, r *http.Request, uid bson.ObjectID) {
@@ -198,10 +253,15 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request, uid bson
 		writeError(w, http.StatusUnauthorized, "user no longer exists")
 		return
 	}
+	if !s.passwordByUser.take(uid.Hex()) {
+		tooMany(w)
+		return
+	}
 	if !auth.CheckPassword(u.PasswordHash, in.Current) {
 		writeError(w, http.StatusForbidden, "current password is incorrect")
 		return
 	}
+	s.passwordByUser.clear(uid.Hex())
 	hash, err := auth.HashPassword(in.Next)
 	if err != nil {
 		s.internal(w, err)
@@ -216,8 +276,17 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request, uid bson
 
 // ---------- users ----------
 
+// searchUsers returns the caller's contacts when q is empty, so the user base can't simply be listed.
 func (s *Server) searchUsers(w http.ResponseWriter, r *http.Request, uid bson.ObjectID) {
-	users, err := s.store.SearchUsers(r.Context(), r.URL.Query().Get("q"), uid, 50)
+	var users []store.User
+	var err error
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	switch n := utf8.RuneCountInString(q); {
+	case n == 0:
+		users, err = s.contacts(r.Context(), uid)
+	case n >= 2:
+		users, err = s.store.SearchUsers(r.Context(), q, uid, 20)
+	}
 	if err != nil {
 		s.internal(w, err)
 		return
@@ -229,16 +298,72 @@ func (s *Server) searchUsers(w http.ResponseWriter, r *http.Request, uid bson.Ob
 	writeJSON(w, http.StatusOK, out)
 }
 
+func (s *Server) contacts(ctx context.Context, uid bson.ObjectID) ([]store.User, error) {
+	ids, err := s.store.ContactIDs(ctx, uid)
+	if err != nil {
+		return nil, err
+	}
+	byID, err := s.store.UsersByIDs(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	return slices.SortedFunc(maps.Values(byID), func(a, b store.User) int { return strings.Compare(a.Name, b.Name) }), nil
+}
+
+// sendToContacts delivers v to everyone sharing a conversation with uid, and to uid when self is set.
+func (s *Server) sendToContacts(ctx context.Context, uid bson.ObjectID, v any, self bool) {
+	ids := s.contactHexIDs(ctx, uid)
+	if self {
+		ids = append(ids, uid.Hex())
+	}
+	s.hub.Send(v, ids...)
+}
+
+func (s *Server) contactHexIDs(ctx context.Context, uid bson.ObjectID) []string {
+	contacts, err := s.store.ContactIDs(ctx, uid)
+	if err != nil {
+		slog.Warn("load contacts", "err", err)
+	}
+	ids := make([]string, len(contacts))
+	for i, id := range contacts {
+		ids[i] = id.Hex()
+	}
+	return ids
+}
+
 // ---------- conversations ----------
 
-func (s *Server) conversationDTO(ctx context.Context, c *store.Conversation, uid bson.ObjectID, peer store.User) (conversationDTO, error) {
-	dto := conversationDTO{ID: c.ID.Hex(), Peer: s.toUser(peer), UpdatedAt: c.UpdatedAt}
+// relatedUsers lists every user conversationDTO needs to describe c.
+func relatedUsers(c *store.Conversation) []bson.ObjectID {
+	return slices.Concat(c.Participants, c.Former)
+}
+
+// conversationDTO renders c for uid. users must contain relatedUsers(c); deleted accounts may be missing.
+func (s *Server) conversationDTO(ctx context.Context, c *store.Conversation, uid bson.ObjectID, users map[bson.ObjectID]store.User) (conversationDTO, error) {
+	dto := conversationDTO{ID: c.ID.Hex(), UpdatedAt: c.UpdatedAt}
+	if c.Group {
+		dto.Group, dto.Name, dto.OwnerID, dto.InviteCode = true, c.Name, c.OwnerID.Hex(), c.InviteCode
+		for _, id := range c.Participants {
+			if u, ok := users[id]; ok {
+				dto.Members = append(dto.Members, s.toUser(u))
+			}
+		}
+		for _, id := range c.Former {
+			if u, ok := users[id]; ok { // only what's needed to label their old messages
+				dto.Former = append(dto.Former, userDTO{ID: id.Hex(), Name: u.Name})
+			}
+		}
+	} else {
+		peerID := c.Peer(uid)
+		peer := s.toUser(users[peerID])
+		dto.Peer = &peer
+		if t, ok := c.LastRead[peerID.Hex()]; ok {
+			dto.PeerLastRead = &t
+		}
+	}
 	if c.LastMessage != nil {
 		m := toMessage(*c.LastMessage)
 		dto.LastMessage = &m
-	}
-	if t, ok := c.LastRead[peer.ID.Hex()]; ok {
-		dto.PeerLastRead = &t
 	}
 	n, err := s.store.UnreadCount(ctx, c, uid)
 	dto.Unread = n
@@ -252,22 +377,22 @@ func (s *Server) listConversations(w http.ResponseWriter, r *http.Request, uid b
 		s.internal(w, err)
 		return
 	}
-	peerIDs := make([]bson.ObjectID, 0, len(convs))
+	ids := []bson.ObjectID{}
 	for i := range convs {
-		peerIDs = append(peerIDs, convs[i].Peer(uid))
+		ids = append(ids, relatedUsers(&convs[i])...)
 	}
-	peers, err := s.store.UsersByIDs(ctx, peerIDs)
+	slices.SortFunc(ids, func(a, b bson.ObjectID) int { return bytes.Compare(a[:], b[:]) })
+	users, err := s.store.UsersByIDs(ctx, slices.Compact(ids))
 	if err != nil {
 		s.internal(w, err)
 		return
 	}
 	out := make([]conversationDTO, 0, len(convs))
 	for i := range convs {
-		peer, ok := peers[convs[i].Peer(uid)]
-		if !ok {
+		if _, ok := users[convs[i].Peer(uid)]; !ok && !convs[i].Group {
 			continue // peer account was deleted
 		}
-		dto, err := s.conversationDTO(ctx, &convs[i], uid, peer)
+		dto, err := s.conversationDTO(ctx, &convs[i], uid, users)
 		if err != nil {
 			s.internal(w, err)
 			return
@@ -304,7 +429,7 @@ func (s *Server) openConversation(w http.ResponseWriter, r *http.Request, uid bs
 		s.internal(w, err)
 		return
 	}
-	dto, err := s.conversationDTO(ctx, c, uid, *peer)
+	dto, err := s.conversationDTO(ctx, c, uid, map[bson.ObjectID]store.User{peerID: *peer})
 	if err != nil {
 		s.internal(w, err)
 		return
@@ -362,15 +487,16 @@ func (s *Server) listMessages(w http.ResponseWriter, r *http.Request, uid bson.O
 }
 
 func (s *Server) postMessage(w http.ResponseWriter, r *http.Request, uid bson.ObjectID) {
-	c, ok := s.conversationFor(w, r, uid)
-	if !ok {
-		return
-	}
 	var in struct {
 		Text     string `json:"text"`
 		ClientID string `json:"clientId"`
 	}
+	// Read the body first: a client could stall it, and membership must be checked after that.
 	if !readJSON(w, r, &in) {
+		return
+	}
+	c, ok := s.conversationFor(w, r, uid)
+	if !ok {
 		return
 	}
 	m, err := s.sendMessage(r.Context(), c, uid, in.Text, in.ClientID)
@@ -416,7 +542,11 @@ func (s *Server) doMarkRead(ctx context.Context, c *store.Conversation, uid bson
 	if err := s.store.MarkRead(ctx, c.ID, uid, now); err != nil {
 		return err
 	}
-	s.hub.Send(readEvent{Type: "read", ConversationID: c.ID.Hex(), UserID: uid.Hex(), At: now}, participantIDs(c)...)
+	to := participantIDs(c)
+	if c.Group { // groups show no read receipts; this only syncs the reader's other devices
+		to = []string{uid.Hex()}
+	}
+	s.hub.Send(readEvent{Type: "read", ConversationID: c.ID.Hex(), UserID: uid.Hex(), At: now}, to...)
 	return nil
 }
 

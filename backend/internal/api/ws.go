@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/coder/websocket"
@@ -40,7 +41,7 @@ func (s *Server) websocket(w http.ResponseWriter, r *http.Request) {
 
 	conn := realtime.NewConn(uid.Hex())
 	if s.hub.Add(conn) {
-		s.hub.Broadcast(presenceEvent{Type: "presence", UserID: conn.UserID, Online: true, LastSeen: time.Now().UTC()}, conn.UserID)
+		s.sendToContacts(ctx, uid, presenceEvent{Type: "presence", UserID: conn.UserID, Online: true, LastSeen: time.Now().UTC()}, false)
 	}
 	defer func() {
 		if s.hub.Remove(conn) {
@@ -50,7 +51,11 @@ func (s *Server) websocket(w http.ResponseWriter, r *http.Request) {
 			if err := s.store.TouchLastSeen(bg, uid, now); err != nil {
 				slog.Warn("touch last seen", "err", err)
 			}
-			s.hub.Broadcast(presenceEvent{Type: "presence", UserID: conn.UserID, Online: false, LastSeen: now}, conn.UserID)
+			contacts := s.contactHexIDs(bg, uid)
+			// A page refresh may have reconnected during the queries above; "offline" would then be stale.
+			if !s.hub.Online(conn.UserID) {
+				s.hub.Send(presenceEvent{Type: "presence", UserID: conn.UserID, Online: false, LastSeen: now}, contacts...)
+			}
 		}
 	}()
 
@@ -89,7 +94,8 @@ func (s *Server) writeLoop(ctx context.Context, cancel context.CancelFunc, ws *w
 }
 
 func (s *Server) readLoop(ctx context.Context, ws *websocket.Conn, conn *realtime.Conn, uid bson.ObjectID) error {
-	// Cache of conversations this socket has touched, to avoid a DB hit per typing event.
+	// Cache of 1:1 conversations this socket has touched, to avoid a DB hit per typing event.
+	// Groups are never cached: a removed member must lose access immediately.
 	convs := map[string]*store.Conversation{}
 	lookup := func(id string) (*store.Conversation, error) {
 		if c, ok := convs[id]; ok {
@@ -103,7 +109,9 @@ func (s *Server) readLoop(ctx context.Context, ws *websocket.Conn, conn *realtim
 		if err != nil || !c.HasParticipant(uid) {
 			return nil, errors.New("conversation not found")
 		}
-		convs[id] = c
+		if !c.Group {
+			convs[id] = c
+		}
 		return c, nil
 	}
 	reply := func(msg string) {
@@ -131,7 +139,8 @@ func (s *Server) readLoop(ctx context.Context, ws *websocket.Conn, conn *realtim
 				reply(err.Error())
 			}
 		case "typing":
-			s.hub.Send(typingEvent{Type: "typing", ConversationID: f.ConversationID, UserID: conn.UserID}, c.Peer(uid).Hex())
+			s.hub.Send(typingEvent{Type: "typing", ConversationID: f.ConversationID, UserID: conn.UserID},
+				slices.DeleteFunc(participantIDs(c), func(id string) bool { return id == conn.UserID })...)
 		case "read":
 			if err := s.doMarkRead(ctx, c, uid); err != nil {
 				slog.Warn("mark read", "err", err)

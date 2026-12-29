@@ -3,7 +3,8 @@ services:
     image: mongo:8
     restart: unless-stopped
     ports:
-      - "27027:27017"   # host 27017 is taken by other local projects
+      # Loopback only: this Mongo has no password. Host 27017 is taken by other local projects.
+      - "127.0.0.1:27027:27017"
     volumes:
       - mongo-data:/data/db
 
@@ -15,7 +16,7 @@ services:
     environment:
       MONGO_URI: mongodb://mongo:27017
       MONGO_DB: chatapp
-      JWT_SECRET: ${JWT_SECRET:-change-me-in-production}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env next to this file (see README)}
       PORT: "8080"
     ports:
       - "8088:8080"

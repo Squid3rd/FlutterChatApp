@@ -24,14 +24,23 @@ func env(key, fallback string) string {
 	return fallback
 }
 
+// checkSecret rejects missing or short secrets: whoever knows the secret can log in as anyone,
+// and every placeholder that has ever been in this repo is shorter than 32 characters.
+func checkSecret(s string) error {
+	if len(s) < 32 {
+		return errors.New("JWT_SECRET must be at least 32 characters, e.g. from: openssl rand -hex 32")
+	}
+	return nil
+}
+
 func main() {
 	addr := ":" + env("PORT", "8088")
 	mongoURI := env("MONGO_URI", "mongodb://localhost:27027")
 	dbName := env("MONGO_DB", "chatapp")
 	secret := os.Getenv("JWT_SECRET")
-	if secret == "" {
-		secret = "dev-secret-change-me"
-		slog.Warn("JWT_SECRET not set, using an insecure development secret")
+	if err := checkSecret(secret); err != nil {
+		slog.Error("refusing to start", "err", err)
+		os.Exit(1)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

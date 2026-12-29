@@ -72,24 +72,6 @@ func (h *Hub) Send(v any, userIDs ...string) {
 	}
 }
 
-// Broadcast delivers v to every connected client except those of skipUser.
-func (h *Hub) Broadcast(v any, skipUser string) {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return
-	}
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	for id, set := range h.conns {
-		if id == skipUser {
-			continue
-		}
-		for c := range set {
-			h.push(c, b)
-		}
-	}
-}
-
 func (h *Hub) push(c *Conn, b []byte) {
 	select {
 	case c.Send <- b:

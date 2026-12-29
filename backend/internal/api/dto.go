@@ -9,7 +9,7 @@ import (
 type userDTO struct {
 	ID       string    `json:"id"`
 	Name     string    `json:"name"`
-	Email    string    `json:"email"`
+	Email    string    `json:"email,omitempty"` // only ever set for the account owner
 	Bio      string    `json:"bio"`
 	Online   bool      `json:"online"`
 	LastSeen time.Time `json:"lastSeen"`
@@ -29,11 +29,19 @@ type messageDTO struct {
 
 type conversationDTO struct {
 	ID           string      `json:"id"`
-	Peer         userDTO     `json:"peer"`
+	Peer         *userDTO    `json:"peer,omitempty"` // 1:1 only
 	LastMessage  *messageDTO `json:"lastMessage"`
 	Unread       int64       `json:"unread"`
 	PeerLastRead *time.Time  `json:"peerLastRead"`
 	UpdatedAt    time.Time   `json:"updatedAt"`
+
+	// Groups only.
+	Group      bool      `json:"group,omitempty"`
+	Name       string    `json:"name,omitempty"`
+	OwnerID    string    `json:"ownerId,omitempty"`
+	InviteCode string    `json:"inviteCode,omitempty"`
+	Members    []userDTO `json:"members,omitempty"`
+	Former     []userDTO `json:"former,omitempty"`
 }
 
 type authResponse struct {
@@ -41,15 +49,22 @@ type authResponse struct {
 	User  userDTO `json:"user"`
 }
 
+// toUser is a user as other people see them: no email.
 func (s *Server) toUser(u store.User) userDTO {
 	return userDTO{
 		ID:       u.ID.Hex(),
 		Name:     u.Name,
-		Email:    u.Email,
 		Bio:      u.Bio,
 		Online:   s.hub.Online(u.ID.Hex()),
 		LastSeen: u.LastSeen,
 	}
+}
+
+// toSelf is the caller's own account, including private fields.
+func (s *Server) toSelf(u store.User) userDTO {
+	dto := s.toUser(u)
+	dto.Email = u.Email
+	return dto
 }
 
 type reactionDTO struct {
@@ -134,6 +149,11 @@ type messageUpdatedEvent struct {
 type userUpdatedEvent struct {
 	Type string  `json:"type"` // user.updated
 	User userDTO `json:"user"`
+}
+
+type conversationEvent struct {
+	Type           string `json:"type"` // conversation.updated (refetch) | conversation.removed (you're out)
+	ConversationID string `json:"conversationId"`
 }
 
 type errorEvent struct {
