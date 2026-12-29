@@ -164,6 +164,8 @@ class _ChatScreenState extends State<ChatScreen> {
 
   MessageActions _actionsFor(Message m) {
     final mine = m.senderId == _store.me.id;
+    // Webhooks can't clean up after themselves, so the group owner can.
+    final ownedBot = m.botName != null && _store.conversation(_cid)?.ownerId == _store.me.id;
     return MessageActions(
       onReact: (e) => _guard(_store.react(m, e)),
       onCopy: () {
@@ -173,7 +175,7 @@ class _ChatScreenState extends State<ChatScreen> {
           ..showSnackBar(const SnackBar(content: Text('copied to clipboard'), duration: Duration(seconds: 1)));
       },
       onEdit: mine ? () => _startEdit(m) : null,
-      onDelete: mine ? () => _confirmDelete(m) : null,
+      onDelete: mine || ownedBot ? () => _confirmDelete(m) : null,
       onHistory: m.edits.isEmpty ? null : () => _showHistory(m),
     );
   }
@@ -604,7 +606,7 @@ class _MessageLog extends StatelessWidget {
 
     final mine = m.senderId == me.id;
     final color = mine ? c.accent : context.handleColor(m.senderId);
-    final sender = handleOf(nameOf(m.senderId));
+    final sender = handleOf(m.botName ?? nameOf(m.senderId));
     final interactive = !m.deleted && m.status == MessageStatus.sent;
     final actions = actionsFor(m);
 
@@ -634,7 +636,9 @@ class _MessageLog extends StatelessWidget {
       tint: mine,
       first: it.startsGroup,
       last: it.endsGroup,
-      header: it.startsGroup ? _Header(handle: mine ? 'you' : sender, color: color, time: clock(m.createdAt)) : null,
+      header: it.startsGroup
+          ? _Header(handle: mine ? 'you' : sender, color: color, time: clock(m.createdAt), bot: m.botName != null)
+          : null,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onLongPress: interactive ? () => showMessageActions(context, actions) : null,
@@ -674,10 +678,13 @@ class _UnreadDivider extends StatelessWidget {
 }
 
 class _Header extends StatelessWidget {
-  const _Header({required this.handle, required this.color, this.time});
+  const _Header({required this.handle, required this.color, this.time, this.bot = false});
   final String handle;
   final Color color;
   final String? time;
+
+  /// Marks webhook messages, so a webhook named after a person can't pass for them.
+  final bool bot;
 
   @override
   Widget build(BuildContext context) => Padding(
@@ -690,6 +697,11 @@ class _Header extends StatelessWidget {
             text: handle,
             style: TextStyle(color: color, fontWeight: FontWeight.w700),
           ),
+          if (bot)
+            TextSpan(
+              text: ' [bot]',
+              style: TextStyle(color: context.dev.string),
+            ),
           if (time != null)
             TextSpan(
               text: '  $time',

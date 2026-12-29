@@ -58,6 +58,7 @@ class ChatStore extends ChangeNotifier {
   User? typingUser(String conversationId) => isTyping(conversationId) ? users[_typing[conversationId]!.userId] : null;
 
   String nameOf(String userId) => users[userId]?.name ?? _formerNames[userId] ?? 'someone';
+  String senderOf(Message m) => m.botName ?? nameOf(m.senderId);
   String titleOf(Conversation c) => c.isGroup ? c.name : nameOf(c.peerId);
 
   Future<void> start() async {

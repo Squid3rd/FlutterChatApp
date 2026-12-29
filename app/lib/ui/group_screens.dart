@@ -10,6 +10,7 @@ import '../design/design.dart';
 import '../models.dart';
 import '../services/api_client.dart';
 import '../state/chat_store.dart';
+import 'webhooks_section.dart';
 
 const _maxMembers = 50; // store.MaxGroupMembers in the backend
 
@@ -378,6 +379,10 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
               ),
             ),
           ),
+        if (owner) ...[
+          const SizedBox(height: Space.xl),
+          WebhooksSection(key: const ValueKey('webhooks'), conversationId: conv.id),
+        ],
         const SizedBox(height: Space.xl),
         Align(
           alignment: Alignment.centerLeft,

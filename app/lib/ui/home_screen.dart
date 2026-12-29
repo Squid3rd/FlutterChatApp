@@ -441,7 +441,7 @@ class _ConversationRow extends StatelessWidget {
                                     text: mine
                                         ? 'you› '
                                         : conv.isGroup
-                                        ? '${handleOf(store.nameOf(last.senderId))}› '
+                                        ? '${handleOf(store.senderOf(last))}${last.botName == null ? '' : ' [bot]'}› '
                                         : '› ',
                                     style: TextStyle(color: mine ? c.accent : c.comment),
                                   ),

@@ -46,9 +46,24 @@ class _FakeApi extends ApiClient {
   @override
   Future<List<Map<String, dynamic>>> conversations() async => list;
 
+  final hooks = <Webhook>[];
+
+  @override
+  Future<List<Webhook>> webhooks(String conversationId) async => [...hooks];
+
+  @override
+  Future<Webhook> createWebhook(String conversationId, String name) async {
+    hooks.add(Webhook(id: 'h1', name: name));
+    return Webhook(id: 'h1', name: name, path: '/api/hooks/TOKEN');
+  }
+
+  @override
+  Future<void> deleteWebhook(String conversationId, String webhookId) async => hooks.clear();
+
   @override
   Future<List<Message>> messages(String conversationId, {String? before, int limit = 50}) async => [
     Message.fromJson(_message('m0', 'u9', 'from someone who left')),
+    Message.fromJson({..._message('mb', 'h1', 'build passed'), 'botName': 'Bob'}),
     Message.fromJson(_message('m1', 'u2', 'from bob')),
     Message.fromJson(_message('m2', 'u3', 'from cat')),
   ];
@@ -104,6 +119,8 @@ void main() {
     for (final handle in ['bob', 'cat', 'gone']) {
       expect(find.textContaining('$handle  ', findRichText: true), findsOneWidget, reason: handle);
     }
+    // A webhook named like a member is still marked as a bot.
+    expect(find.textContaining('bob [bot]  ', findRichText: true), findsOneWidget);
     expect(find.text('3 members'), findsOneWidget);
     expect(tester.takeException(), isNull);
 
@@ -127,10 +144,46 @@ void main() {
       await tester.pump();
       expect(find.text('remove'), owner == 'u1' ? findsNWidgets(2) : findsNothing);
       expect(find.text('reset invite'), owner == 'u1' ? findsOneWidget : findsNothing);
+      expect(find.text('new webhook'), owner == 'u1' ? findsOneWidget : findsNothing);
       expect(find.text('leave group'), findsOneWidget);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
       store.dispose();
     }
+  });
+
+  testWidgets('creating a webhook shows its URL once; deleting removes it', (tester) async {
+    tester.view.physicalSize = const Size(1000, 2400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final store = _store(_FakeApi([_group()]));
+    await store.refreshConversations();
+    await tester.pumpWidget(_app(store, const GroupInfoScreen(conversationId: 'group1')));
+    await tester.pump();
+
+    Future<void> press(String label) async {
+      await tester.tap(find.text(label).last);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+    }
+
+    await press('new webhook');
+    await press('create');
+    expect(find.textContaining('ตั้งชื่อ'), findsOneWidget);
+    await tester.enterText(find.byType(TextField).last, 'GitHub CI');
+    await press('create');
+    expect(find.textContaining('/api/hooks/TOKEN'), findsOneWidget);
+    await tester.binding.handlePopRoute(); // system back must not lose the URL
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.textContaining('/api/hooks/TOKEN'), findsOneWidget);
+    await press('done');
+    expect(find.textContaining('/api/hooks/TOKEN'), findsNothing);
+    expect(find.text('GitHub CI'), findsOneWidget);
+    await press('delete');
+    await press('delete'); // the confirmation dialog
+    expect(find.text('GitHub CI'), findsNothing);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+    store.dispose();
   });
 }

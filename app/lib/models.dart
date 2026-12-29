@@ -54,6 +54,7 @@ class Message {
     required this.text,
     required this.createdAt,
     this.status = MessageStatus.sent,
+    this.botName,
     this.clientId,
     List<Reaction>? reactions,
     List<MessageEdit>? edits,
@@ -69,6 +70,9 @@ class Message {
   String id;
   final String conversationId;
   final String senderId;
+
+  /// Set when a webhook sent this; [senderId] is then the webhook, not a user.
+  final String? botName;
   String text;
   DateTime createdAt;
   MessageStatus status;
@@ -97,6 +101,7 @@ class Message {
     senderId: j['senderId'] as String,
     text: j['text'] as String? ?? '',
     createdAt: DateTime.parse(j['createdAt'] as String).toLocal(),
+    botName: j['botName'] as String?,
     clientId: clientId,
     reactions: [
       for (final r in (j['reactions'] as List?) ?? const [])
@@ -174,6 +179,19 @@ class Conversation {
   static Map<String, String> formerNames(Map<String, dynamic> j) => {
     for (final u in (j['former'] as List?) ?? const []) u['id'] as String: u['name'] as String,
   };
+}
+
+/// Lets scripts and CI post into a group.
+class Webhook {
+  Webhook({required this.id, required this.name, this.path});
+  final String id;
+  final String name;
+
+  /// Secret URL path. Only known right after creation; the backend can't show it again.
+  final String? path;
+
+  factory Webhook.fromJson(Map<String, dynamic> j) =>
+      Webhook(id: j['id'] as String, name: j['name'] as String, path: j['path'] as String?);
 }
 
 /// What an invite leads to, shown before joining.

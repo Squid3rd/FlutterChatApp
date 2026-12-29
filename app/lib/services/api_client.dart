@@ -113,6 +113,18 @@ class ApiClient {
   Future<Map<String, dynamic>> resetInvite(String conversationId) async =>
       await _post('/api/conversations/$conversationId/invite') as Map<String, dynamic>;
 
+  Future<List<Webhook>> webhooks(String conversationId) async => [
+    for (final j in await _get('/api/conversations/$conversationId/webhooks') as List)
+      Webhook.fromJson(j as Map<String, dynamic>),
+  ];
+
+  Future<Webhook> createWebhook(String conversationId, String name) async => Webhook.fromJson(
+    await _post('/api/conversations/$conversationId/webhooks', {'name': name}) as Map<String, dynamic>,
+  );
+
+  Future<void> deleteWebhook(String conversationId, String webhookId) =>
+      _delete('/api/conversations/$conversationId/webhooks/$webhookId');
+
   /// Leaves the group when [userId] is the caller, otherwise removes that member (owner only).
   Future<void> removeMember(String conversationId, String userId) =>
       _delete('/api/conversations/$conversationId/members/$userId');
