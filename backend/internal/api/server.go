@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/mail"
 	"net/netip"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -34,6 +35,7 @@ type Server struct {
 	loginByAccount *limiter // client address + email
 	loginByAddr    *limiter // client address, against trying many emails
 	passwordByUser *limiter
+	hookByID       *limiter
 }
 
 func New(st *store.Store, a *auth.Auth, hub *realtime.Hub) *Server {
@@ -42,6 +44,7 @@ func New(st *store.Store, a *auth.Auth, hub *realtime.Hub) *Server {
 		loginByAccount: newLimiter(10, 15*time.Minute),
 		loginByAddr:    newLimiter(100, 15*time.Minute),
 		passwordByUser: newLimiter(10, 15*time.Minute),
+		hookByID:       newLimiter(hooksPerMinute, time.Minute),
 	}
 }
 
@@ -66,6 +69,10 @@ func (s *Server) Routes() http.Handler {
 	mux.Handle("POST /api/invites/join", s.requireAuth(s.joinInvite))
 	mux.Handle("POST /api/conversations/{id}/invite", s.requireAuth(s.resetInvite))
 	mux.Handle("DELETE /api/conversations/{id}/members/{userId}", s.requireAuth(s.removeMember))
+	mux.Handle("GET /api/conversations/{id}/webhooks", s.requireAuth(s.listWebhooks))
+	mux.Handle("POST /api/conversations/{id}/webhooks", s.requireAuth(s.createWebhook))
+	mux.Handle("DELETE /api/conversations/{id}/webhooks/{hookId}", s.requireAuth(s.deleteWebhook))
+	mux.HandleFunc("POST "+hookPath+"{token}", s.receiveWebhook)
 	mux.Handle("POST /api/messages/{id}/reactions", s.requireAuth(s.react))
 	mux.Handle("PATCH /api/messages/{id}", s.requireAuth(s.editMessage))
 	mux.Handle("DELETE /api/messages/{id}", s.requireAuth(s.deleteMessage))
@@ -641,9 +648,14 @@ func (s *Server) editMessage(w http.ResponseWriter, r *http.Request, uid bson.Ob
 	s.respondMessageUpdate(w, c, out, err)
 }
 
+// deleteMessage lets senders delete their own messages, and group owners delete webhook messages.
 func (s *Server) deleteMessage(w http.ResponseWriter, r *http.Request, uid bson.ObjectID) {
-	m, c, ok := s.messageFor(w, r, uid, true)
+	m, c, ok := s.messageFor(w, r, uid, false)
 	if !ok {
+		return
+	}
+	if m.SenderID != uid && (m.BotName == "" || c.OwnerID != uid) {
+		writeError(w, http.StatusForbidden, "you can only change your own messages")
 		return
 	}
 	out, err := s.store.DeleteMessage(r.Context(), m)
@@ -730,12 +742,21 @@ func withCORS(next http.Handler) http.Handler {
 	})
 }
 
+// logPath hides webhook tokens, which are credentials. The path is cleaned first because
+// requests like //api/hooks/x reach the log before the mux redirects them.
+func logPath(p string) string {
+	if strings.HasPrefix(path.Clean("/"+p), hookPath) {
+		return hookPath + "***"
+	}
+	return p
+}
+
 func withLogging(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		next.ServeHTTP(w, r)
 		if r.URL.Path != "/ws" { // websocket requests live for the whole session
-			slog.Info("http", "method", r.Method, "path", r.URL.Path, "dur", time.Since(start).Round(time.Millisecond))
+			slog.Info("http", "method", r.Method, "path", logPath(r.URL.Path), "dur", time.Since(start).Round(time.Millisecond))
 		}
 	})
 }

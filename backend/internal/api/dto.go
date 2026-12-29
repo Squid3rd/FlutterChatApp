@@ -19,6 +19,7 @@ type messageDTO struct {
 	ID             string        `json:"id"`
 	ConversationID string        `json:"conversationId"`
 	SenderID       string        `json:"senderId"`
+	BotName        string        `json:"botName,omitempty"` // sent by a webhook
 	Text           string        `json:"text"`
 	CreatedAt      time.Time     `json:"createdAt"`
 	Reactions      []reactionDTO `json:"reactions,omitempty"`
@@ -85,6 +86,7 @@ func toMessage(m store.Message) messageDTO {
 		ID:             m.ID.Hex(),
 		ConversationID: m.ConversationID.Hex(),
 		SenderID:       m.SenderID.Hex(),
+		BotName:        m.BotName,
 		Text:           m.Text,
 		CreatedAt:      m.CreatedAt,
 		EditedAt:       m.EditedAt,

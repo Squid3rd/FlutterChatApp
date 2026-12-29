@@ -35,6 +35,7 @@ type Message struct {
 	ID             bson.ObjectID `bson:"_id,omitempty"`
 	ConversationID bson.ObjectID `bson:"conversationId"`
 	SenderID       bson.ObjectID `bson:"senderId"`
+	BotName        string        `bson:"botName,omitempty"` // set when a webhook sent it; SenderID is then the webhook
 	Text           string        `bson:"text"`
 	CreatedAt      time.Time     `bson:"createdAt"`
 
@@ -88,6 +89,7 @@ type Store struct {
 	users  *mongo.Collection
 	convs  *mongo.Collection
 	msgs   *mongo.Collection
+	hooks  *mongo.Collection
 }
 
 func New(ctx context.Context, uri, dbName string) (*Store, error) {
@@ -106,6 +108,7 @@ func New(ctx context.Context, uri, dbName string) (*Store, error) {
 		users:  db.Collection("users"),
 		convs:  db.Collection("conversations"),
 		msgs:   db.Collection("messages"),
+		hooks:  db.Collection("webhooks"),
 	}
 	return s, s.ensureIndexes(ctx)
 }
@@ -124,6 +127,12 @@ func (s *Store) ensureIndexes(ctx context.Context) error {
 		{Keys: bson.D{{Key: "participants", Value: 1}, {Key: "updatedAt", Value: -1}}},
 		{Keys: bson.D{{Key: "inviteCode", Value: 1}}, Options: options.Index().SetUnique(true).
 			SetPartialFilterExpression(bson.M{"inviteCode": bson.M{"$exists": true}})},
+	}); err != nil {
+		return err
+	}
+	if _, err := s.hooks.Indexes().CreateMany(ctx, []mongo.IndexModel{
+		{Keys: bson.D{{Key: "tokenHash", Value: 1}}, Options: options.Index().SetUnique(true)},
+		{Keys: bson.D{{Key: "conversationId", Value: 1}}},
 	}); err != nil {
 		return err
 	}
@@ -306,11 +315,11 @@ func (s *Store) InsertMessage(ctx context.Context, m *Message) error {
 	if _, err := s.msgs.InsertOne(ctx, m); err != nil {
 		return err
 	}
-	_, err := s.convs.UpdateByID(ctx, m.ConversationID, bson.M{"$set": bson.M{
-		"lastMessage":                  m,
-		"updatedAt":                    m.CreatedAt,
-		"lastRead." + m.SenderID.Hex(): m.CreatedAt,
-	}})
+	set := bson.M{"lastMessage": m, "updatedAt": m.CreatedAt}
+	if m.BotName == "" {
+		set["lastRead."+m.SenderID.Hex()] = m.CreatedAt
+	}
+	_, err := s.convs.UpdateByID(ctx, m.ConversationID, bson.M{"$set": set})
 	return err
 }
 
