@@ -59,6 +59,8 @@ Flutter SDK lives at `C:\src\flutter` (on user PATH).
 - Auth: `requireAuth` middleware passes `uid bson.ObjectID` to handlers; WS auth via `?token=`.
 - WS protocol: client frames `message.send|typing|read`; server events `message.new|message.updated|typing|read|presence|user.updated|conversation.updated|conversation.removed|error`.
 - Groups live in `conversations` (`group: true`, `key: "group:<id>"`). Never cache a group's membership: a kicked member must lose access at once.
+- Webhook messages carry `botName`, and their `senderId` is the webhook, not a user. Only the token hash is stored;
+  the token is a credential, so keep `/api/hooks/*` paths out of logs (`logPath`).
 - Never send another user's email: `toUser` for others, `toSelf` for the account owner.
 - Messages: soft delete; edits keep history in `edits[]`; reactions are an allow-list (`allowedReactions` in both `dto.go` and `models.dart` — keep in sync).
 - App state: `ChangeNotifier` + `provider`; `ChatStore._upsert` keeps one `User` instance per id; optimistic send with `clientId`.

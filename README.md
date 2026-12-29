@@ -75,6 +75,31 @@ REST (ทุก endpoint ยกเว้น auth ต้องส่ง `Authoriz
 | POST | `/api/invites/join` | `{code}` เข้ากลุ่ม (อ่านข้อความเก่าได้) |
 | POST | `/api/conversations/{id}/invite` | เปลี่ยนรหัสเชิญ (เจ้าของกลุ่มเท่านั้น) |
 | DELETE | `/api/conversations/{id}/members/{userId}` | ออกจากกลุ่มเอง หรือเจ้าของเอาคนออก (รหัสเชิญเดิมใช้ไม่ได้ทันที) |
+| GET / POST | `/api/conversations/{id}/webhooks` | ดูรายการ / สร้างด้วย `{name}` → `{id, name, path}` โดย `path` แสดงครั้งเดียว (เจ้าของกลุ่มเท่านั้น สูงสุด 10 ตัว) |
+| DELETE | `/api/conversations/{id}/webhooks/{hookId}` | ลบ webhook |
+| POST | `/api/hooks/{token}` | ส่งข้อความเข้าห้อง ไม่ต้องใช้ `Authorization` |
+
+### Webhook: ส่งข้อความเข้าห้องจาก CI หรือ script
+
+สร้างได้จากหน้า info ของกลุ่ม แล้วส่งข้อความด้วย:
+
+```bash
+curl -d "deploy เสร็จแล้ว" "$AURORA_WEBHOOK"
+make test 2>&1 | tail -n 40 | curl --data-binary @- "$AURORA_WEBHOOK"
+```
+
+- รับข้อความธรรมดา, `{"text": "..."}` หรือ `{"content": "..."}` ยาวเกิน 4000 ตัวอักษรจะถูกตัด (JSON ต้องไม่เกิน 64 KB) ส่งได้ 30 ครั้งต่อนาทีต่อ webhook
+- ใครมี URL ก็ส่งเข้าห้องได้ ให้เก็บเป็น secret ถ้าหลุดให้ลบแล้วสร้างใหม่
+
+ตัวอย่าง GitHub Actions (เก็บ URL เต็มไว้ใน secret ชื่อ `AURORA_WEBHOOK` และ backend ต้องเข้าถึงได้จากอินเทอร์เน็ต):
+
+```yaml
+- name: Notify Aurora
+  if: always()
+  env:
+    AURORA_WEBHOOK: ${{ secrets.AURORA_WEBHOOK }}
+  run: curl -fsS -d "CI ${{ job.status }} · $GITHUB_REPOSITORY@${GITHUB_SHA::7}" "$AURORA_WEBHOOK"
+```
 
 WebSocket: `GET /ws?token=<jwt>`
 
