@@ -49,7 +49,7 @@ Flutter SDK lives at `C:\src\flutter` (on user PATH).
 - `app/lib/design/` — devchat design system (tokens, theme, components, gallery). Import `design/design.dart`
 - `app/lib/chat/` — pure-Dart logic: `markup.dart` (markdown, highlight, diff), `commands.dart` (slash commands)
 - `app/lib/ui/` — screens (`auth`, `home`, `chat`, `profile`) and `ui/chat/` chat widgets (composer, rich message, extras)
-- `app/test/` — unit (`markup_test`) and widget tests (`widget_test`, `chat_widgets_test`)
+- `app/test/` — unit (`markup_test`) and widget tests (`widget_test`, `chat_widgets_test`, `ux_test`); `chat_sync_test`, `connection_test`, `launch_test` cover reload, reconnect and startup
 
 ## Conventions
 

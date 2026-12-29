@@ -66,7 +66,8 @@ Hierarchy comes from size + weight (600–800) + colour role. No all-caps.
 | Component | File | Notes |
 |---|---|---|
 | `DevPressable` | primitives | Base for anything tappable: hover, press, focus, Enter/Space, click cursor. Build custom tappables on it. |
-| `DevButton` | controls | `primary` (one per view) · `ghost` `[ label ]` brackets open on hover / squeeze on press · `danger`. Supports `loading`, `trailing` key hint, `expand`. |
+| `DevButton` | controls | `primary` (one per view) · `ghost` `[ label ]` brackets open on hover / squeeze on press · `danger`. Supports `loading`, `trailing` key hint, `semanticLabel` for symbol labels. As wide as its content unless `expand`; 44px high to touch. |
+| `RetryButton` | controls | `retry` that shows its spinner until the returned future finishes. |
 | `DevField` | controls | Label as a flag (`--email`), prompt glyph (`›`, `>`, `grep`, `"`), block cursor, focus ring, `error` shown as `✗ …` below. |
 | `Identicon` | identicon | 5×5 pixel avatar from the user id, with online indicator. Use instead of photos/initials. |
 | `GroupIcon` | identicon | `#` tile in the group's handle colour. Use wherever a group stands in for a person. |
@@ -74,7 +75,9 @@ Hierarchy comes from size + weight (600–800) + colour role. No all-caps.
 | `DevStatusBar` + `StatusItem` | chrome | Bottom bar for connection state, counts, shortcut hints. |
 | `DevRow` | chrome | List row with hover/press fill and an accent bar sliding in from the left. |
 | `LabeledRule` | chrome | `──── 2026-12-25 · วันนี้ ────` separators. |
-| `TerminalNote` | chrome | Empty/error states as terminal output (`$ ls ~/chats` → `total 0`) + optional action. |
+| `TerminalNote` | chrome | Empty/error states as terminal output (`$ ls ~/chats` → `total 0`, or `error:`) + optional action. |
+| `LoadErrorBar` | chrome | One-line error + `retry` above data that is still shown. |
+| `HintBar` + `Hint` | hint_bar | One-time tip docked above an input; `null` collapses it. Never an overlay, never takes focus. |
 | `CommentLabel` | primitives | `// section  (count)` headings. |
 | `DevTag`, `Kbd` | primitives | Counts/flags; keyboard hints. |
 | `BrailleSpinner`, `BlinkCursor`, `Typewriter` | primitives | Loading, idle prompt, reveal-on-arrival. |
@@ -100,6 +103,10 @@ These are chat-specific, so they live next to the chat screen rather than in `li
 - **Screen header**: `panel` bar, 56–60px, back chevron, then a path-like title or the peer identity.
 - **Prompt line**: `handle@aurora:~/path $` + `BlinkCursor` (home header, composer).
 - **Lists**: `CommentLabel` heading → `DevRow`s. Empty state → `TerminalNote` with a primary action.
+- **Failed loads**: never show an empty state. No data yet → `TerminalNote(error:)` + `RetryButton`; data on screen →
+  keep it and add a `LoadErrorBar`.
+- **Teaching**: empty states explain the next step. Tips (`HintBar`) show once, one per opened chat; what was seen is in
+  `lib/state/tips.dart`. Everything a tip says is also on `HelpScreen` (`[ ? ]`, Profile → `// help`).
 - **Messages**: a log, not bubbles. Each sender has a 2px gutter in their handle colour; the first line of a group
   shows `handle  HH:mm`. Your lines get a faint accent tint. Status is text: spinner → `✓✓ seen` / `✗ failed`.
 - **New message effect**: slide in from the left (14px) + handle-coloured highlight fading over `Motion.flash` +
