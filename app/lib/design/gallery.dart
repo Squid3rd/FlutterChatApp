@@ -173,7 +173,10 @@ class _DesignGalleryState extends State<DesignGallery> {
             Wrap(
               spacing: Space.md,
               runSpacing: Space.md,
-              children: [for (final u in _users) Identicon(user: u, size: 48)],
+              children: [
+                for (final u in _users) Identicon(user: u, size: 48),
+                GroupIcon(id: _users.first.id, name: 'backend', size: 48),
+              ],
             ),
           ),
           section(

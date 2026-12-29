@@ -90,13 +90,32 @@ class ApiClient {
     return list.map((e) => User.fromJson(e as Map<String, dynamic>)).toList();
   }
 
-  Future<List<(Conversation, User)>> conversations() async {
-    final list = await _get('/api/conversations') as List;
-    return list.map((e) => Conversation.fromJson(e as Map<String, dynamic>)).toList();
+  /// Conversations are returned as raw JSON; [ChatStore] merges the embedded people into its cache.
+  Future<List<Map<String, dynamic>>> conversations() async =>
+      (await _get('/api/conversations') as List).cast<Map<String, dynamic>>();
+
+  Future<Map<String, dynamic>> openConversation(String userId) async =>
+      await _post('/api/conversations', {'userId': userId}) as Map<String, dynamic>;
+
+  // ---- groups ----
+
+  Future<Map<String, dynamic>> createGroup(String name, List<String> userIds) async =>
+      await _post('/api/groups', {'name': name, 'userIds': userIds}) as Map<String, dynamic>;
+
+  Future<InvitePreview> previewInvite(String code) async {
+    final j = await _post('/api/invites/preview', {'code': code});
+    return InvitePreview(name: j['name'] as String, members: j['members'] as int, joined: j['joined'] as bool);
   }
 
-  Future<(Conversation, User)> openConversation(String userId) async =>
-      Conversation.fromJson(await _post('/api/conversations', {'userId': userId}) as Map<String, dynamic>);
+  Future<Map<String, dynamic>> joinInvite(String code) async =>
+      await _post('/api/invites/join', {'code': code}) as Map<String, dynamic>;
+
+  Future<Map<String, dynamic>> resetInvite(String conversationId) async =>
+      await _post('/api/conversations/$conversationId/invite') as Map<String, dynamic>;
+
+  /// Leaves the group when [userId] is the caller, otherwise removes that member (owner only).
+  Future<void> removeMember(String conversationId, String userId) =>
+      _delete('/api/conversations/$conversationId/members/$userId');
 
   Future<List<Message>> messages(String conversationId, {String? before, int limit = 50}) async {
     final list =

@@ -23,7 +23,12 @@ class ChatStore extends ChangeNotifier {
   final Map<String, Conversation> _conversations = {};
   final Map<String, List<Message>> _messages = {};
   final Map<String, bool> _hasMore = {};
-  final Map<String, DateTime> _typingUntil = {};
+
+  /// conversation id → who is typing there, and until when to show it. Latest typist wins.
+  final Map<String, ({String userId, DateTime until})> _typing = {};
+
+  /// Names of people who left a group, by user id.
+  final Map<String, String> _formerNames = {};
   final Set<String> _loadingOlder = {};
 
   bool loadingConversations = true;
@@ -36,7 +41,7 @@ class ChatStore extends ChangeNotifier {
   bool get connected => socket.connected.value;
 
   List<Conversation> get conversations {
-    final list = _conversations.values.where((c) => c.lastMessage != null).toList()
+    final list = _conversations.values.where((c) => c.isGroup || c.lastMessage != null).toList()
       ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
     return list;
   }
@@ -49,7 +54,11 @@ class ChatStore extends ChangeNotifier {
   User? user(String id) => users[id];
   List<Message>? messages(String conversationId) => _messages[conversationId];
   bool hasMore(String conversationId) => _hasMore[conversationId] ?? true;
-  bool isTyping(String conversationId) => (_typingUntil[conversationId]?.isAfter(DateTime.now())) ?? false;
+  bool isTyping(String conversationId) => (_typing[conversationId]?.until.isAfter(DateTime.now())) ?? false;
+  User? typingUser(String conversationId) => isTyping(conversationId) ? users[_typing[conversationId]!.userId] : null;
+
+  String nameOf(String userId) => users[userId]?.name ?? _formerNames[userId] ?? 'someone';
+  String titleOf(Conversation c) => c.isGroup ? c.name : nameOf(c.peerId);
 
   Future<void> start() async {
     unawaited(socket.connect());
@@ -57,11 +66,14 @@ class ChatStore extends ChangeNotifier {
   }
 
   Future<void> refreshConversations() async {
+    // Only groups known before the request can be judged stale; one may be joined while it's in flight.
+    final known = _conversations.keys.toSet();
     try {
       final list = await api.conversations();
-      for (final (c, peer) in list) {
-        _conversations[c.id] = c;
-        _upsert(peer);
+      final ids = {for (final j in list) _merge(j).id};
+      // Groups we were removed from while offline. The backend lists at most 200 conversations.
+      if (list.length < 200) {
+        _conversations.removeWhere((id, c) => c.isGroup && known.contains(id) && !ids.contains(id));
       }
       error = null;
     } on ApiException catch (e) {
@@ -81,6 +93,14 @@ class ChatStore extends ChangeNotifier {
     } on ApiException catch (_) {
       // Non-critical: the online strip just stays empty.
     }
+  }
+
+  /// Stores a conversation from the backend together with the people in it.
+  Conversation _merge(Map<String, dynamic> json) {
+    final (c, people) = Conversation.fromJson(json);
+    people.forEach(_upsert);
+    _formerNames.addAll(Conversation.formerNames(json));
+    return _conversations[c.id] = c;
   }
 
   /// Keeps one User object per id so every screen (and Session.me) sees updates.
@@ -109,11 +129,46 @@ class ChatStore extends ChangeNotifier {
 
   /// Opens (or creates) the 1:1 conversation with [userId].
   Future<Conversation> openWith(String userId) async {
-    final (c, peer) = await api.openConversation(userId);
-    _upsert(peer);
-    _conversations.putIfAbsent(c.id, () => c);
+    final c = _merge(await api.openConversation(userId));
     _notify();
-    return _conversations[c.id]!;
+    return c;
+  }
+
+  // ---------- groups ----------
+
+  Future<Conversation> createGroup(String name, List<String> userIds) async {
+    final c = _merge(await api.createGroup(name, userIds));
+    _notify();
+    return c;
+  }
+
+  Future<InvitePreview> previewInvite(String code) => api.previewInvite(code);
+
+  Future<Conversation> joinInvite(String code) async {
+    final c = _merge(await api.joinInvite(code));
+    _notify();
+    return c;
+  }
+
+  Future<void> resetInvite(String conversationId) async {
+    _merge(await api.resetInvite(conversationId));
+    _notify();
+  }
+
+  Future<void> removeMember(String conversationId, String userId) async {
+    await api.removeMember(conversationId, userId);
+    if (userId == me.id) {
+      _forget(conversationId);
+    } else {
+      await refreshConversations();
+    }
+  }
+
+  void _forget(String conversationId) {
+    _conversations.remove(conversationId);
+    _messages.remove(conversationId);
+    _typing.remove(conversationId);
+    _notify();
   }
 
   Future<void> loadMessages(String conversationId) async {
@@ -261,7 +316,7 @@ class ChatStore extends ChangeNotifier {
         _applyIncoming(Message.fromJson(e['message'] as Map<String, dynamic>), e['clientId'] as String?);
       case 'typing':
         final cid = e['conversationId'] as String;
-        _typingUntil[cid] = DateTime.now().add(const Duration(seconds: 4));
+        _typing[cid] = (userId: e['userId'] as String, until: DateTime.now().add(const Duration(seconds: 4)));
         _typingSweep ??= Timer.periodic(const Duration(seconds: 1), (_) => _sweepTyping());
         _notify();
       case 'read':
@@ -285,6 +340,10 @@ class ChatStore extends ChangeNotifier {
         _notify();
       case 'message.updated':
         _applyUpdate(Message.fromJson(e['message'] as Map<String, dynamic>));
+      case 'conversation.updated':
+        refreshConversations();
+      case 'conversation.removed':
+        _forget(e['conversationId'] as String);
       case 'user.updated':
         _upsert(User.fromJson(e['user'] as Map<String, dynamic>));
         _notify();
@@ -307,7 +366,7 @@ class ChatStore extends ChangeNotifier {
       }
     }
     final mine = m.senderId == me.id;
-    if (!mine) _typingUntil.remove(m.conversationId);
+    if (_typing[m.conversationId]?.userId == m.senderId) _typing.remove(m.conversationId);
 
     final c = _conversations[m.conversationId];
     if (c == null) {
@@ -335,10 +394,10 @@ class ChatStore extends ChangeNotifier {
 
   void _sweepTyping() {
     final now = DateTime.now();
-    final before = _typingUntil.length;
-    _typingUntil.removeWhere((_, until) => until.isBefore(now));
-    if (_typingUntil.length != before) _notify();
-    if (_typingUntil.isEmpty) {
+    final before = _typing.length;
+    _typing.removeWhere((_, t) => t.until.isBefore(now));
+    if (_typing.length != before) _notify();
+    if (_typing.isEmpty) {
       _typingSweep?.cancel();
       _typingSweep = null;
     }

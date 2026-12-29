@@ -78,6 +78,45 @@ class Identicon extends StatelessWidget {
   }
 }
 
+/// Avatar for a group: a `#` tile in the group's handle colour.
+class GroupIcon extends StatelessWidget {
+  const GroupIcon({super.key, required this.id, required this.name, this.size = 40});
+  final String id;
+  final String name;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.dev;
+    return Semantics(
+      label: name,
+      image: true,
+      child: ExcludeSemantics(
+        child: Container(
+          width: size,
+          height: size,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: c.panel,
+            borderRadius: BorderRadius.circular(size > 48 ? Radii.lg : Radii.md),
+            border: Border.all(color: c.line),
+          ),
+          child: Text(
+            '#',
+            textScaler: TextScaler.noScaling,
+            style: TextStyle(
+              fontSize: size * 0.5,
+              height: 1,
+              fontWeight: FontWeight.w800,
+              color: context.handleColor(id),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _PixelPainter extends CustomPainter {
   _PixelPainter(this.bits, this.color);
   final int bits;

@@ -4,7 +4,7 @@ class User {
   User({
     required this.id,
     required this.name,
-    required this.email,
+    this.email = '',
     required this.online,
     required this.lastSeen,
     this.bio = '',
@@ -12,6 +12,8 @@ class User {
 
   final String id;
   String name;
+
+  /// Only set for the logged-in user; the backend never exposes other people's addresses.
   final String email;
   String bio;
   bool online;
@@ -20,7 +22,7 @@ class User {
   factory User.fromJson(Map<String, dynamic> j) => User(
     id: j['id'] as String,
     name: j['name'] as String,
-    email: j['email'] as String,
+    email: j['email'] as String? ?? '',
     bio: j['bio'] as String? ?? '',
     online: j['online'] as bool? ?? false,
     lastSeen: DateTime.parse(j['lastSeen'] as String).toLocal(),
@@ -117,30 +119,67 @@ class Conversation {
     required this.unread,
     required this.peerLastRead,
     required this.updatedAt,
+    this.isGroup = false,
+    this.name = '',
+    this.ownerId,
+    this.inviteCode,
+    this.memberIds = const [],
   });
 
   final String id;
+
+  /// The other person in a 1:1 chat; empty for groups.
   final String peerId;
+
+  final bool isGroup;
+  final String name;
+  final String? ownerId;
+  final String? inviteCode;
+  final List<String> memberIds;
   Message? lastMessage;
   int unread;
   DateTime? peerLastRead;
   DateTime updatedAt;
 
-  /// Returns the conversation plus the embedded peer user.
-  static (Conversation, User) fromJson(Map<String, dynamic> j) {
-    final peer = User.fromJson(j['peer'] as Map<String, dynamic>);
+  /// Returns the conversation plus the people embedded in it: the peer, or a group's members.
+  static (Conversation, List<User>) fromJson(Map<String, dynamic> j) {
+    final isGroup = j['group'] as bool? ?? false;
+    final people = [
+      if (isGroup)
+        for (final m in (j['members'] as List?) ?? const []) User.fromJson(m as Map<String, dynamic>)
+      else
+        User.fromJson(j['peer'] as Map<String, dynamic>),
+    ];
     final last = j['lastMessage'];
     final read = j['peerLastRead'];
     return (
       Conversation(
         id: j['id'] as String,
-        peerId: peer.id,
+        peerId: isGroup ? '' : people.single.id,
         lastMessage: last == null ? null : Message.fromJson(last as Map<String, dynamic>),
         unread: (j['unread'] as num?)?.toInt() ?? 0,
         peerLastRead: read == null ? null : DateTime.parse(read as String).toLocal(),
         updatedAt: DateTime.parse(j['updatedAt'] as String).toLocal(),
+        isGroup: isGroup,
+        name: j['name'] as String? ?? '',
+        ownerId: j['ownerId'] as String?,
+        inviteCode: j['inviteCode'] as String?,
+        memberIds: isGroup ? [for (final u in people) u.id] : const [],
       ),
-      peer,
+      people,
     );
   }
+
+  /// Names of people who left a group, for labelling their old messages.
+  static Map<String, String> formerNames(Map<String, dynamic> j) => {
+    for (final u in (j['former'] as List?) ?? const []) u['id'] as String: u['name'] as String,
+  };
+}
+
+/// What an invite leads to, shown before joining.
+class InvitePreview {
+  InvitePreview({required this.name, required this.members, required this.joined});
+  final String name;
+  final int members;
+  final bool joined;
 }

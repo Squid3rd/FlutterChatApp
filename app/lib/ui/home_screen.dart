@@ -11,6 +11,7 @@ import '../services/api_client.dart';
 import '../state/chat_store.dart';
 import 'chat_screen.dart';
 import 'format.dart';
+import 'group_screens.dart';
 import 'profile_screen.dart';
 
 /// `Mild Chanya` → `mild_chanya`, for prompt-style handles.
@@ -26,6 +27,13 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> {
   final _search = TextEditingController();
   String _query = '';
+
+  @override
+  void initState() {
+    super.initState();
+    final invite = takeLaunchInvite();
+    if (invite != null) WidgetsBinding.instance.addPostFrameCallback((_) => _join(invite));
+  }
 
   @override
   void dispose() {
@@ -48,12 +56,28 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _newChat() async {
-    final user = await showModalBottomSheet<User>(
+    final pick = await showModalBottomSheet<Object>(
       context: context,
       isScrollControlled: true,
       builder: (_) => const _CommandPalette(),
     );
-    if (user != null) await _chatWith(user);
+    if (!mounted) return;
+    switch (pick) {
+      case final User user:
+        await _chatWith(user);
+      case _PaletteAction.createGroup:
+        final id = await Navigator.of(context)
+            .push<String>(MaterialPageRoute(builder: (_) => const CreateGroupScreen()));
+        if (id != null && mounted) _openChat(id);
+      case _PaletteAction.join:
+        await _join();
+    }
+  }
+
+  Future<void> _join([String? invite]) async {
+    if (!mounted) return;
+    final id = await showJoinDialog(context, invite: invite);
+    if (id != null && mounted) _openChat(id);
   }
 
   void _profile() => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const ProfileScreen()));
@@ -65,8 +89,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final q = _query.toLowerCase();
     final convs = store.conversations.where((conv) {
       if (q.isEmpty) return true;
-      final peer = store.user(conv.peerId);
-      return (peer?.name.toLowerCase().contains(q) ?? false) ||
+      return store.titleOf(conv).toLowerCase().contains(q) ||
           (conv.lastMessage?.text.toLowerCase().contains(q) ?? false);
     }).toList();
     final online = store.onlineUsers;
@@ -342,22 +365,23 @@ class _ConversationRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.dev;
     final conv = conversation;
-    final peer = store.user(conv.peerId);
-    if (peer == null) return const SizedBox.shrink();
-    final last = conv.lastMessage!;
-    final mine = last.senderId == store.me.id;
-    final typing = store.isTyping(conv.id);
+    final peer = conv.isGroup ? null : store.user(conv.peerId);
+    if (!conv.isGroup && peer == null) return const SizedBox.shrink();
+    final title = store.titleOf(conv);
+    final last = conv.lastMessage; // null for a group nobody has written in yet
+    final mine = last?.senderId == store.me.id;
+    final typing = store.typingUser(conv.id);
     final unread = conv.unread > 0;
-    final seen = mine && conv.peerLastRead != null && !conv.peerLastRead!.isBefore(last.createdAt);
+    final seen = mine && conv.peerLastRead != null && !conv.peerLastRead!.isBefore(last!.createdAt);
 
     return DevRow(
       onTap: onTap,
-      semanticLabel: 'แชทกับ ${peer.name}',
+      semanticLabel: conv.isGroup ? 'กลุ่ม $title' : 'แชทกับ $title',
       child: Row(
         children: [
           Hero(
-            tag: 'avatar-${peer.id}',
-            child: Identicon(user: peer, size: 42),
+            tag: 'avatar-${peer?.id ?? conv.id}',
+            child: peer == null ? GroupIcon(id: conv.id, name: title, size: 42) : Identicon(user: peer, size: 42),
           ),
           const SizedBox(width: Space.md),
           Expanded(
@@ -368,19 +392,19 @@ class _ConversationRow extends StatelessWidget {
                   children: [
                     Expanded(
                       child: Text(
-                        peer.name,
+                        title,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                           fontSize: TypeScale.bodyLg,
                           fontWeight: unread ? FontWeight.w800 : FontWeight.w600,
-                          color: context.handleColor(peer.id),
+                          color: context.handleColor(peer?.id ?? conv.id),
                         ),
                       ),
                     ),
                     const SizedBox(width: Space.sm),
                     Text(
-                      listTime(last.createdAt),
+                      listTime(last?.createdAt ?? conv.updatedAt),
                       style: TextStyle(fontSize: TypeScale.caption, color: unread ? c.text : c.comment),
                     ),
                   ],
@@ -389,23 +413,36 @@ class _ConversationRow extends StatelessWidget {
                 Row(
                   children: [
                     Expanded(
-                      child: typing
+                      child: typing != null
                           ? Row(
                               children: [
                                 BrailleSpinner(color: c.accent, size: TypeScale.small),
                                 const SizedBox(width: 6),
-                                Text(
-                                  'typing…',
-                                  style: TextStyle(fontSize: TypeScale.small, color: c.accent),
+                                Flexible(
+                                  child: Text(
+                                    conv.isGroup ? '${handleOf(typing.name)} typing…' : 'typing…',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(fontSize: TypeScale.small, color: c.accent),
+                                  ),
                                 ),
                               ],
+                            )
+                          : last == null
+                          ? Text(
+                              '// new group',
+                              style: TextStyle(fontSize: TypeScale.small, color: c.comment),
                             )
                           : Text.rich(
                               TextSpan(
                                 style: TextStyle(fontSize: TypeScale.small, color: unread ? c.text : c.muted),
                                 children: [
                                   TextSpan(
-                                    text: mine ? 'you› ' : '› ',
+                                    text: mine
+                                        ? 'you› '
+                                        : conv.isGroup
+                                        ? '${handleOf(store.nameOf(last.senderId))}› '
+                                        : '› ',
                                     style: TextStyle(color: mine ? c.accent : c.comment),
                                   ),
                                   TextSpan(
@@ -423,7 +460,7 @@ class _ConversationRow extends StatelessWidget {
                     const SizedBox(width: Space.sm),
                     if (unread)
                       DevTag(conv.unread > 99 ? '99+' : '${conv.unread}')
-                    else if (mine)
+                    else if (mine && !conv.isGroup)
                       Text(
                         seen ? '✓✓' : '✓',
                         style: TextStyle(fontSize: TypeScale.small, color: seen ? c.accent : c.comment),
@@ -444,7 +481,10 @@ class _NextIntent extends Intent {
   final int delta;
 }
 
+enum _PaletteAction { createGroup, join }
+
 /// Ctrl+K command palette for starting a chat. Arrow keys move, Enter opens.
+/// Pops a [User] to chat with, or a [_PaletteAction].
 class _CommandPalette extends StatefulWidget {
   const _CommandPalette();
 
@@ -536,7 +576,7 @@ class _CommandPaletteState extends State<_CommandPalette> {
                   child: DevField(
                     controller: _q,
                     prompt: '>',
-                    hint: 'พิมพ์ชื่อหรืออีเมล',
+                    hint: 'ชื่อ (2 ตัวขึ้นไป) หรืออีเมลเต็ม',
                     autofocus: true,
                     textInputAction: TextInputAction.go,
                     onSubmitted: (_) => _pick(),
@@ -546,6 +586,23 @@ class _CommandPaletteState extends State<_CommandPalette> {
                     },
                   ),
                 ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(Space.sm, Space.sm, Space.sm, 0),
+              child: Wrap(
+                children: [
+                  DevButton(
+                    kind: DevButtonKind.ghost,
+                    label: 'new group',
+                    onPressed: () => Navigator.pop(context, _PaletteAction.createGroup),
+                  ),
+                  DevButton(
+                    kind: DevButtonKind.ghost,
+                    label: 'join with invite',
+                    onPressed: () => Navigator.pop(context, _PaletteAction.join),
+                  ),
+                ],
               ),
             ),
             const SizedBox(height: Space.sm),
@@ -560,7 +617,10 @@ class _CommandPaletteState extends State<_CommandPalette> {
                   : results.isEmpty
                   ? const Padding(
                       padding: EdgeInsets.all(Space.lg),
-                      child: TerminalNote(command: 'who', lines: ['ไม่พบผู้ใช้']),
+                      child: TerminalNote(
+                        command: 'who',
+                        lines: ['ไม่พบผู้ใช้', 'ค้นด้วยชื่ออย่างน้อย 2 ตัวอักษร หรืออีเมลเต็ม'],
+                      ),
                     )
                   : ListView.builder(
                       padding: const EdgeInsets.fromLTRB(Space.sm, 0, Space.sm, Space.xl),
@@ -594,7 +654,7 @@ class _CommandPaletteState extends State<_CommandPalette> {
                                         ),
                                       ),
                                       Text(
-                                        u.bio.isNotEmpty ? '// ${u.bio}' : u.email,
+                                        u.bio.isNotEmpty ? '// ${u.bio}' : '@${handleOf(u.name)}',
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
                                         style: TextStyle(fontSize: TypeScale.small, color: c.comment),

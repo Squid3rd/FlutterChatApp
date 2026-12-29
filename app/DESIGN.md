@@ -69,6 +69,7 @@ Hierarchy comes from size + weight (600–800) + colour role. No all-caps.
 | `DevButton` | controls | `primary` (one per view) · `ghost` `[ label ]` brackets open on hover / squeeze on press · `danger`. Supports `loading`, `trailing` key hint, `expand`. |
 | `DevField` | controls | Label as a flag (`--email`), prompt glyph (`›`, `>`, `grep`, `"`), block cursor, focus ring, `error` shown as `✗ …` below. |
 | `Identicon` | identicon | 5×5 pixel avatar from the user id, with online indicator. Use instead of photos/initials. |
+| `GroupIcon` | identicon | `#` tile in the group's handle colour. Use wherever a group stands in for a person. |
 | `DevWindow` | chrome | Title bar with three dots + path title. Frames auth, editors, dialogs. |
 | `DevStatusBar` + `StatusItem` | chrome | Bottom bar for connection state, counts, shortcut hints. |
 | `DevRow` | chrome | List row with hover/press fill and an accent bar sliding in from the left. |

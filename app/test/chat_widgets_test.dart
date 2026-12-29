@@ -5,6 +5,7 @@ import 'package:aurora_chat/ui/chat/message_extras.dart';
 import 'package:aurora_chat/ui/chat/rich_message.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:intl/date_symbol_data_local.dart';
 import 'package:material_ui/material_ui.dart';
 
 Widget _app(Widget child) => MaterialApp(
@@ -24,6 +25,8 @@ Message _msg({String text = 'hello', List<Reaction>? reactions, List<MessageEdit
 );
 
 void main() {
+  setUpAll(() => initializeDateFormatting('th'));
+
   testWidgets('RichMessage renders code blocks and inline markup', (tester) async {
     await tester.pumpWidget(
       _app(const RichMessage('try **this**:\n```go\nfunc main() {}\n```\nsee https://go.dev', style: TextStyle())),

@@ -28,7 +28,7 @@ void main() {
   });
 
   test('conversation json parsing', () {
-    final (c, peer) = Conversation.fromJson({
+    final (c, people) = Conversation.fromJson({
       'id': 'c1',
       'peer': {'id': 'u2', 'name': 'Bob', 'email': 'b@x.dev', 'online': true, 'lastSeen': '2026-01-01T00:00:00Z'},
       'lastMessage': {
@@ -43,7 +43,7 @@ void main() {
       'updatedAt': '2026-01-01T00:00:00Z',
     });
     expect(c.peerId, 'u2');
-    expect(peer.online, isTrue);
+    expect(people.single.online, isTrue);
     expect(c.unread, 3);
     expect(c.lastMessage!.text, 'hi');
   });

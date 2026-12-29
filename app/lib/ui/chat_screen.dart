@@ -11,6 +11,7 @@ import 'chat/composer.dart';
 import 'chat/message_extras.dart';
 import 'chat/rich_message.dart';
 import 'format.dart';
+import 'group_screens.dart';
 import 'home_screen.dart' show handleOf;
 
 const _groupGap = Duration(minutes: 5);
@@ -187,16 +188,27 @@ class _ChatScreenState extends State<ChatScreen> {
     final c = context.dev;
     final store = context.watch<ChatStore>();
     final conv = store.conversation(_cid);
-    final peer = conv == null ? null : store.user(conv.peerId);
-    if (conv == null || peer == null) {
+    final peer = conv == null || conv.isGroup ? null : store.user(conv.peerId);
+    if (conv == null || (!conv.isGroup && peer == null)) {
+      // Left or removed from the group while this screen was open.
       return Scaffold(
-        body: Center(child: BrailleSpinner(color: c.accent)),
+        body: SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(Space.xl),
+            child: TerminalNote(
+              command: 'cd ~/chats/$_cid',
+              lines: const ['permission denied', 'คุณไม่ได้อยู่ในแชทนี้แล้ว'],
+              action: DevButton(label: 'back', onPressed: () => Navigator.maybePop(context)),
+            ),
+          ),
+        ),
       );
     }
     final msgs = store.messages(_cid);
-    final typing = store.isTyping(_cid);
+    final typing = store.typingUser(_cid);
+    final title = store.titleOf(conv);
 
-    final peerCount = msgs?.where((m) => m.senderId == peer.id).length ?? 0;
+    final peerCount = msgs?.where((m) => m.senderId != store.me.id && !m.isSystem).length ?? 0;
     if (!_away) _seenPeerCount = peerCount;
     final newBelow = peerCount - _seenPeerCount;
 
@@ -204,7 +216,7 @@ class _ChatScreenState extends State<ChatScreen> {
       body: SafeArea(
         child: Column(
           children: [
-            _ChatHeader(peer: peer, typing: typing, conversationId: _cid),
+            _ChatHeader(conversation: conv, title: title, peer: peer, typing: typing),
             Expanded(
               child: Stack(
                 children: [
@@ -216,13 +228,12 @@ class _ChatScreenState extends State<ChatScreen> {
                             ? Center(
                                 child: BrailleSpinner(color: c.accent, size: TypeScale.title),
                               )
-                            : msgs.isEmpty && !typing
-                            ? _EmptyChat(peer: peer, onQuick: _send)
+                            : msgs.isEmpty && typing == null
+                            ? _EmptyChat(conversation: conv, title: title, peer: peer, onQuick: _send)
                             : _MessageLog(
                                 controller: _scroll,
                                 messages: msgs,
                                 me: store.me,
-                                peer: peer,
                                 peerLastRead: conv.peerLastRead,
                                 typing: typing,
                                 animateExcept: _initialIds ?? const {},
@@ -233,7 +244,7 @@ class _ChatScreenState extends State<ChatScreen> {
                                 actionsFor: _actionsFor,
                                 onReact: (m, e) => _guard(store.react(m, e)),
                                 onHistory: _showHistory,
-                                nameOf: (id) => store.user(id)?.name ?? 'someone',
+                                nameOf: store.nameOf,
                               ),
                       ),
                     ),
@@ -249,7 +260,7 @@ class _ChatScreenState extends State<ChatScreen> {
             Composer(
               controller: _text,
               focus: _focus,
-              peerHandle: handleOf(peer.name),
+              peerHandle: handleOf(title),
               onSubmit: _submit,
               onTyping: () => store.typing(_cid),
               editing: _editing,
@@ -310,16 +321,22 @@ class _JumpButton extends StatelessWidget {
 }
 
 class _ChatHeader extends StatelessWidget {
-  const _ChatHeader({required this.peer, required this.typing, required this.conversationId});
-  final User peer;
-  final bool typing;
-  final String conversationId;
+  const _ChatHeader({required this.conversation, required this.title, required this.peer, required this.typing});
+  final Conversation conversation;
+  final String title;
+
+  /// Null for groups.
+  final User? peer;
+  final User? typing;
 
   @override
   Widget build(BuildContext context) {
     final c = context.dev;
+    final conv = conversation;
+    final peer = this.peer;
+    final typing = this.typing;
     final Widget status;
-    if (typing) {
+    if (typing != null) {
       status = Row(
         key: const ValueKey('typing'),
         mainAxisSize: MainAxisSize.min,
@@ -327,10 +344,16 @@ class _ChatHeader extends StatelessWidget {
           BrailleSpinner(color: c.accent, size: TypeScale.caption),
           const SizedBox(width: 6),
           Text(
-            'typing…',
+            conv.isGroup ? '${handleOf(typing.name)} typing…' : 'typing…',
             style: TextStyle(fontSize: TypeScale.caption, color: c.accent),
           ),
         ],
+      );
+    } else if (peer == null) {
+      status = Text(
+        '${conv.memberIds.length} members',
+        key: const ValueKey('members'),
+        style: TextStyle(fontSize: TypeScale.caption, color: c.comment),
       );
     } else {
       status = Text(
@@ -354,8 +377,8 @@ class _ChatHeader extends StatelessWidget {
             icon: Icon(Icons.chevron_left_rounded, color: c.text),
           ),
           Hero(
-            tag: 'avatar-${peer.id}',
-            child: Identicon(user: peer, size: 36),
+            tag: 'avatar-${peer?.id ?? conv.id}',
+            child: peer == null ? GroupIcon(id: conv.id, name: title, size: 36) : Identicon(user: peer, size: 36),
           ),
           const SizedBox(width: Space.md),
           Expanded(
@@ -364,21 +387,23 @@ class _ChatHeader extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  peer.name,
+                  title,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: TypeScale.bodyLg,
                     fontWeight: FontWeight.w700,
-                    color: context.handleColor(peer.id),
+                    color: context.handleColor(peer?.id ?? conv.id),
                     height: 1.2,
                   ),
                 ),
                 const SizedBox(height: 2),
                 Row(
                   children: [
-                    AnimatedSwitcher(duration: Motion.of(context, Motion.fast), child: status),
-                    if (peer.bio.isNotEmpty)
+                    Flexible(
+                      child: AnimatedSwitcher(duration: Motion.of(context, Motion.fast), child: status),
+                    ),
+                    if (peer != null && peer.bio.isNotEmpty)
                       Flexible(
                         child: Text(
                           '  // ${peer.bio}',
@@ -392,13 +417,28 @@ class _ChatHeader extends StatelessWidget {
               ],
             ),
           ),
-          Padding(
-            padding: const EdgeInsets.only(right: Space.lg),
-            child: Text(
-              '#${conversationId.substring(conversationId.length - 6)}',
-              style: TextStyle(fontSize: TypeScale.caption, color: c.comment),
+          if (conv.isGroup)
+            Padding(
+              padding: const EdgeInsets.only(right: Space.sm),
+              child: Tooltip(
+                message: 'สมาชิกและลิงก์เชิญ',
+                child: DevButton(
+                  kind: DevButtonKind.ghost,
+                  label: 'info',
+                  onPressed: () =>
+                      Navigator.of(context)
+                          .push(MaterialPageRoute<void>(builder: (_) => GroupInfoScreen(conversationId: conv.id))),
+                ),
+              ),
+            )
+          else
+            Padding(
+              padding: const EdgeInsets.only(right: Space.lg),
+              child: Text(
+                '#${conv.id.substring(conv.id.length - 6)}',
+                style: TextStyle(fontSize: TypeScale.caption, color: c.comment),
+              ),
             ),
-          ),
         ],
       ),
     );
@@ -421,7 +461,10 @@ class _DayItem extends _Item {
 
 class _UnreadItem extends _Item {}
 
-class _TypingItem extends _Item {}
+class _TypingItem extends _Item {
+  _TypingItem(this.user);
+  final User user;
+}
 
 /// The conversation rendered as a log: a coloured gutter per sender, handle + time on the first line.
 class _MessageLog extends StatelessWidget {
@@ -429,7 +472,6 @@ class _MessageLog extends StatelessWidget {
     required this.controller,
     required this.messages,
     required this.me,
-    required this.peer,
     required this.peerLastRead,
     required this.typing,
     required this.animateExcept,
@@ -446,9 +488,8 @@ class _MessageLog extends StatelessWidget {
   final ScrollController controller;
   final List<Message> messages;
   final User me;
-  final User peer;
   final DateTime? peerLastRead;
-  final bool typing;
+  final User? typing;
   final Set<String> animateExcept;
   final String? unreadAnchorId;
   final int unreadCount;
@@ -495,7 +536,7 @@ class _MessageLog extends StatelessWidget {
         ),
       );
     }
-    if (typing) items.add(_TypingItem());
+    if (typing case final user?) items.add(_TypingItem(user));
     return items.reversed.toList();
   }
 
@@ -503,7 +544,6 @@ class _MessageLog extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.dev;
     final items = _buildItems();
-    final peerColor = context.handleColor(peer.id);
 
     return ListView.builder(
       controller: controller,
@@ -521,19 +561,19 @@ class _MessageLog extends StatelessWidget {
         return switch (items[i]) {
           _DayItem(:final day) => LabeledRule(dayLabel(day)),
           _UnreadItem() => _UnreadDivider(count: unreadCount),
-          _TypingItem() => _NewLine(
+          _TypingItem(:final user) => _NewLine(
             key: const ValueKey('typing'),
-            color: peerColor,
+            color: context.handleColor(user.id),
             child: _Line(
-              color: peerColor,
-              header: _Header(handle: handleOf(peer.name), color: peerColor),
+              color: context.handleColor(user.id),
+              header: _Header(handle: handleOf(user.name), color: context.handleColor(user.id)),
               child: Row(
                 children: [
                   Text(
                     'is typing ',
                     style: TextStyle(fontSize: TypeScale.body, color: c.muted),
                   ),
-                  BrailleSpinner(color: peerColor),
+                  BrailleSpinner(color: context.handleColor(user.id)),
                 ],
               ),
             ),
@@ -563,14 +603,15 @@ class _MessageLog extends StatelessWidget {
     }
 
     final mine = m.senderId == me.id;
-    final color = mine ? c.accent : context.handleColor(peer.id);
+    final color = mine ? c.accent : context.handleColor(m.senderId);
+    final sender = handleOf(nameOf(m.senderId));
     final interactive = !m.deleted && m.status == MessageStatus.sent;
     final actions = actionsFor(m);
 
     Widget body = _MessageBody(
       message: m,
       mine: mine,
-      handle: mine ? handleOf(me.name) : handleOf(peer.name),
+      handle: sender,
       color: color,
       showSeen: it.showSeen,
       animate: animate,
@@ -593,9 +634,7 @@ class _MessageLog extends StatelessWidget {
       tint: mine,
       first: it.startsGroup,
       last: it.endsGroup,
-      header: it.startsGroup
-          ? _Header(handle: mine ? 'you' : handleOf(peer.name), color: color, time: clock(m.createdAt))
-          : null,
+      header: it.startsGroup ? _Header(handle: mine ? 'you' : sender, color: color, time: clock(m.createdAt)) : null,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onLongPress: interactive ? () => showMessageActions(context, actions) : null,
@@ -853,13 +892,18 @@ class _NewLineState extends State<_NewLine> with SingleTickerProviderStateMixin 
 }
 
 class _EmptyChat extends StatelessWidget {
-  const _EmptyChat({required this.peer, required this.onQuick});
-  final User peer;
+  const _EmptyChat({required this.conversation, required this.title, required this.peer, required this.onQuick});
+  final Conversation conversation;
+  final String title;
+
+  /// Null for groups.
+  final User? peer;
   final ValueChanged<String> onQuick;
 
   @override
   Widget build(BuildContext context) {
-    const quick = ['สวัสดี', 'ว่างคุยไหม?', 'hello, world'];
+    final peer = this.peer;
+    final quick = ['สวัสดี', if (peer != null) 'ว่างคุยไหม?', 'hello, world'];
     return Center(
       child: SingleChildScrollView(
         padding: const EdgeInsets.all(Space.xl),
@@ -869,14 +913,20 @@ class _EmptyChat extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
-              Identicon(user: peer, size: 64, showOnline: false),
+              if (peer == null)
+                GroupIcon(id: conversation.id, name: title, size: 64)
+              else
+                Identicon(user: peer, size: 64, showOnline: false),
               const SizedBox(height: Space.lg),
               TerminalNote(
-                command: 'cat ~/chats/${handleOf(peer.name)}.log',
+                command: 'cat ~/chats/${handleOf(title)}.log',
                 lines: [
                   '(empty)',
-                  if (peer.bio.isNotEmpty) '// ${peer.bio}',
-                  'ยังไม่มีข้อความ เริ่มทักก่อนได้เลย หรือพิมพ์ /help',
+                  if (peer != null && peer.bio.isNotEmpty) '// ${peer.bio}',
+                  if (peer == null)
+                    'ห้องพร้อมแล้ว กด [ info ] เพื่อชวนเพื่อนเข้ากลุ่ม'
+                  else
+                    'ยังไม่มีข้อความ เริ่มทักก่อนได้เลย หรือพิมพ์ /help',
                 ],
               ),
               const SizedBox(height: Space.xl),
