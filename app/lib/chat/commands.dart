@@ -78,6 +78,7 @@ CommandResult runCommand(String input, {required String handle, Random? random})
     case 'help':
       return SystemLine(
         [
+          'กดค้างหรือชี้ที่ข้อความเพื่อแก้ไข ลบ react',
           'available commands:',
           for (final c in slashCommands) '  /${c.name} ${c.args}'.padRight(24) + c.description,
         ].join('\n'),

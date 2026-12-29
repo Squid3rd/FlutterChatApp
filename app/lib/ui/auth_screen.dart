@@ -30,6 +30,7 @@ class _AuthScreenState extends State<AuthScreen> {
   }
 
   Future<void> _submit() async {
+    if (_loading) return; // Enter in the password field still submits while the button is loading
     final session = context.read<Session>();
     final email = _email.text.trim();
     final password = _password.text;
@@ -209,11 +210,7 @@ class _BootLog extends StatelessWidget {
     );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        line('booting aurora v1.0', 'ok', 0),
-        line('connecting ${apiBaseUrl.replaceFirst(RegExp('^https?://'), '')}', 'ok', 260),
-        line('loading session', 'ready', 520),
-      ],
+      children: [line('booting aurora v1.0', 'ok', 0), line('loading session', 'ready', 260)],
     );
   }
 }

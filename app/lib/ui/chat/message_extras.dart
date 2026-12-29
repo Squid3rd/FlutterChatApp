@@ -5,6 +5,7 @@ import '../../chat/markup.dart';
 import '../../design/design.dart';
 import '../../models.dart';
 import '../format.dart';
+import 'composer.dart' show hasHardwareKeyboard;
 
 /// GitHub-style reaction chips under a message. Tap toggles; the count pops when it changes.
 class ReactionBar extends StatelessWidget {
@@ -90,6 +91,13 @@ class ReactionBar extends StatelessWidget {
     );
   }
 }
+
+/// How to reach [MessageActions] with whatever the user is touching the app with right now.
+/// The hover toolbar only exists on desktop platforms; long press works everywhere.
+String get messageActionsTip =>
+    hasHardwareKeyboard && FocusManager.instance.highlightMode == FocusHighlightMode.traditional
+    ? 'ชี้เมาส์ที่ข้อความ เพื่อ react คัดลอก แก้ไข หรือลบ'
+    : 'กดค้างที่ข้อความ เพื่อ react คัดลอก แก้ไข หรือลบ';
 
 /// Actions a user can take on a message. Null callbacks are hidden.
 class MessageActions {

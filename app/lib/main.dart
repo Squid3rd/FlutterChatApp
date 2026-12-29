@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:intl/date_symbol_data_local.dart';
@@ -9,13 +11,14 @@ import 'state/session.dart';
 import 'design/design.dart';
 import 'ui/auth_screen.dart';
 import 'ui/home_screen.dart';
+import 'ui/start_screen.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await initializeDateFormatting('th');
 
   final session = Session(ApiClient());
-  await session.restore();
+  unawaited(session.restore()); // StartScreen shows until this settles
   runApp(ChangeNotifierProvider.value(value: session, child: const AuroraApp()));
 }
 
@@ -61,8 +64,13 @@ class _Root extends StatelessWidget {
   Widget build(BuildContext context) {
     // No AnimatedSwitcher here: the outgoing HomeScreen would outlive the ChatStore on logout.
     // Each screen fades in on its own instead.
-    final loggedIn = context.watch<Session>().isLoggedIn;
-    return _FadeIn(key: ValueKey(loggedIn), child: loggedIn ? const HomeScreen() : const AuthScreen());
+    final session = context.watch<Session>();
+    final Widget screen = session.isLoggedIn
+        ? const HomeScreen()
+        : session.launch == LaunchPhase.done
+        ? const AuthScreen()
+        : const StartScreen();
+    return _FadeIn(key: ValueKey(screen.runtimeType), child: screen);
   }
 }
 

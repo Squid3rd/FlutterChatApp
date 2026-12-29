@@ -19,6 +19,7 @@ class DevButton extends StatelessWidget {
     this.loading = false,
     this.trailing,
     this.expand = false,
+    this.semanticLabel,
   });
 
   final String label;
@@ -28,7 +29,12 @@ class DevButton extends StatelessWidget {
 
   /// Small hint after the label, e.g. `⏎`.
   final String? trailing;
+
+  /// Fill the available width. Otherwise the button is only as wide as its content.
   final bool expand;
+
+  /// Read by screen readers instead of [label], for labels that are only a symbol.
+  final String? semanticLabel;
 
   @override
   Widget build(BuildContext context) {
@@ -41,7 +47,7 @@ class DevButton extends StatelessWidget {
               HapticFeedback.selectionClick();
               onPressed!();
             },
-      semanticLabel: label,
+      semanticLabel: semanticLabel ?? label,
       builder: (context, s) {
         final disabled = onPressed == null && !loading;
         final Widget content;
@@ -55,30 +61,35 @@ class DevButton extends StatelessWidget {
               borderRadius: BorderRadius.circular(Radii.md),
               border: Border.all(color: s.focused ? c.text : Colors.transparent, width: 1.5),
             ),
-            alignment: Alignment.center,
-            child: loading
-                ? BrailleSpinner(color: c.onAccent, size: TypeScale.bodyLg)
-                : Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        label,
-                        style: TextStyle(fontSize: TypeScale.body, fontWeight: FontWeight.w700, color: c.onAccent),
-                      ),
-                      if (trailing != null) ...[
-                        const SizedBox(width: Space.sm),
-                        Text(
-                          trailing!,
-                          style: TextStyle(fontSize: TypeScale.body, color: c.onAccent.withValues(alpha: 0.6)),
-                        ),
-                      ],
-                    ],
+            child: _LoadingSwap(
+              loading: loading,
+              spinner: BrailleSpinner(color: c.onAccent, size: TypeScale.bodyLg),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: TypeScale.body, fontWeight: FontWeight.w700, color: c.onAccent),
+                    ),
                   ),
+                  if (trailing != null) ...[
+                    const SizedBox(width: Space.sm),
+                    Text(
+                      trailing!,
+                      style: TextStyle(fontSize: TypeScale.body, color: c.onAccent.withValues(alpha: 0.6)),
+                    ),
+                  ],
+                ],
+              ),
+            ),
           );
         } else {
           final col = kind == DevButtonKind.danger ? c.danger : c.text;
           final gap = s.pressed ? 2.0 : (s.active ? 10.0 : 6.0);
-          content = AnimatedContainer(
+          final box = AnimatedContainer(
             duration: dur,
             height: 40,
             padding: const EdgeInsets.symmetric(horizontal: Space.md),
@@ -87,37 +98,53 @@ class DevButton extends StatelessWidget {
               borderRadius: BorderRadius.circular(Radii.md),
               border: Border.all(color: s.focused ? c.accent : Colors.transparent, width: 1.5),
             ),
-            alignment: Alignment.center,
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  '[',
-                  style: TextStyle(color: c.comment, fontSize: TypeScale.body),
-                ),
-                AnimatedContainer(duration: dur, curve: Motion.enter, width: gap),
-                if (loading)
-                  BrailleSpinner(color: col)
-                else
+            child: Center(
+              widthFactor: 1,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
                   Text(
-                    label,
-                    style: TextStyle(color: col, fontSize: TypeScale.body, fontWeight: FontWeight.w600),
+                    '[',
+                    style: TextStyle(color: c.comment, fontSize: TypeScale.body),
                   ),
-                if (trailing != null && !loading) ...[
-                  const SizedBox(width: Space.sm),
+                  AnimatedContainer(duration: dur, curve: Motion.enter, width: gap),
+                  Flexible(
+                    child: _LoadingSwap(
+                      loading: loading,
+                      spinner: BrailleSpinner(color: col),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Flexible(
+                            child: Text(
+                              label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(color: col, fontSize: TypeScale.body, fontWeight: FontWeight.w600),
+                            ),
+                          ),
+                          if (trailing != null) ...[
+                            const SizedBox(width: Space.sm),
+                            Text(
+                              trailing!,
+                              style: TextStyle(color: c.comment, fontSize: TypeScale.body),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+                  AnimatedContainer(duration: dur, curve: Motion.enter, width: gap),
                   Text(
-                    trailing!,
+                    ']',
                     style: TextStyle(color: c.comment, fontSize: TypeScale.body),
                   ),
                 ],
-                AnimatedContainer(duration: dur, curve: Motion.enter, width: gap),
-                Text(
-                  ']',
-                  style: TextStyle(color: c.comment, fontSize: TypeScale.body),
-                ),
-              ],
+              ),
             ),
           );
+          // Looks 40 high but is tappable over 44.
+          content = Padding(padding: const EdgeInsets.symmetric(vertical: 2), child: box);
         }
         final scaled = AnimatedScale(
           scale: s.pressed ? 0.97 : 1,
@@ -128,6 +155,53 @@ class DevButton extends StatelessWidget {
       },
     );
   }
+}
+
+/// Shows [spinner] over an invisible [child], so a button keeps its width while loading.
+class _LoadingSwap extends StatelessWidget {
+  const _LoadingSwap({required this.loading, required this.spinner, required this.child});
+  final bool loading;
+  final Widget spinner;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Center(
+    widthFactor: 1,
+    child: Stack(
+      alignment: Alignment.center,
+      children: [
+        Opacity(opacity: loading ? 0 : 1, child: child),
+        if (loading) spinner,
+      ],
+    ),
+  );
+}
+
+/// `retry` that shows a spinner until [onRetry] finishes.
+class RetryButton extends StatefulWidget {
+  const RetryButton({super.key, required this.onRetry, this.kind = DevButtonKind.ghost});
+  final Future<void> Function() onRetry;
+  final DevButtonKind kind;
+
+  @override
+  State<RetryButton> createState() => _RetryButtonState();
+}
+
+class _RetryButtonState extends State<RetryButton> {
+  bool _loading = false;
+
+  Future<void> _run() async {
+    setState(() => _loading = true);
+    try {
+      await widget.onRetry();
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      DevButton(kind: widget.kind, label: 'retry', loading: _loading, onPressed: _run);
 }
 
 /// Labelled input. The label reads like a CLI flag (`--email`) and lights up on focus.
@@ -150,6 +224,7 @@ class DevField extends StatefulWidget {
     this.maxLines = 1,
     this.suffix,
     this.enabled = true,
+    this.keepFocusOnSubmit = false,
   });
 
   final TextEditingController controller;
@@ -168,6 +243,9 @@ class DevField extends StatefulWidget {
   final int maxLines;
   final Widget? suffix;
   final bool enabled;
+
+  /// Enter normally drops focus. Set this when submitting may do nothing and the user keeps typing.
+  final bool keepFocusOnSubmit;
 
   @override
   State<DevField> createState() => _DevFieldState();
@@ -242,6 +320,7 @@ class _DevFieldState extends State<DevField> {
                   textInputAction: widget.textInputAction,
                   onChanged: widget.onChanged,
                   onSubmitted: widget.onSubmitted,
+                  onEditingComplete: widget.keepFocusOnSubmit ? widget.controller.clearComposing : null,
                   autofocus: widget.autofocus,
                   autofillHints: widget.autofillHints,
                   maxLength: widget.maxLength,

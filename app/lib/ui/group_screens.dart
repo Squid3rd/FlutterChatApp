@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -10,6 +8,9 @@ import '../design/design.dart';
 import '../models.dart';
 import '../services/api_client.dart';
 import '../state/chat_store.dart';
+import '../state/user_search.dart';
+import 'people_search_note.dart';
+import 'simple_page.dart';
 import 'webhooks_section.dart';
 
 const _maxMembers = 50; // store.MaxGroupMembers in the backend
@@ -23,57 +24,16 @@ String? takeLaunchInvite() {
   return parseInvite(Uri.base.toString());
 }
 
-/// Shared frame: header with a back button and a centred, scrollable column.
-class _GroupPage extends StatelessWidget {
-  const _GroupPage({required this.title, required this.children});
-  final String title;
-  final List<Widget> children;
+const copyInviteLabel = kIsWeb ? 'copy invite link' : 'copy invite code';
 
-  @override
-  Widget build(BuildContext context) {
-    final c = context.dev;
-    return Scaffold(
-      body: SafeArea(
-        child: Column(
-          children: [
-            Container(
-              height: 60,
-              decoration: BoxDecoration(
-                color: c.panel,
-                border: Border(bottom: BorderSide(color: c.line)),
-              ),
-              child: Row(
-                children: [
-                  IconButton(
-                    tooltip: 'กลับ',
-                    onPressed: () => Navigator.maybePop(context),
-                    icon: Icon(Icons.chevron_left_rounded, color: c.text),
-                  ),
-                  Expanded(
-                    child: Text(
-                      title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: TypeScale.bodyLg, fontWeight: FontWeight.w700),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            Expanded(
-              child: Center(
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 560),
-                  child: ListView(padding: const EdgeInsets.all(Space.lg), children: children),
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
+void copyInvite(BuildContext context, String code) {
+  Clipboard.setData(ClipboardData(text: inviteText(code, appUrl: kIsWeb ? Uri.base : null)));
+  _toast(context, 'copied to clipboard');
 }
+
+void _toast(BuildContext context, String text) => ScaffoldMessenger.of(context)
+  ..hideCurrentSnackBar()
+  ..showSnackBar(SnackBar(content: Text(text), duration: const Duration(seconds: 2)));
 
 class _UserLine extends StatelessWidget {
   const _UserLine({required this.user, this.trailing});
@@ -109,39 +69,22 @@ class CreateGroupScreen extends StatefulWidget {
 class _CreateGroupScreenState extends State<CreateGroupScreen> {
   late final ChatStore _store = context.read<ChatStore>();
   final _name = TextEditingController();
-  final _q = TextEditingController();
+  late final _search = UserSearch(_store);
   final _picked = <String, User>{};
-  Timer? _debounce;
-  List<User>? _results;
-  String? _searchError, _nameError, _error;
+  String? _nameError, _error;
   bool _saving = false;
 
   @override
   void initState() {
     super.initState();
-    _search('');
+    _search.addListener(() => setState(() {}));
   }
 
   @override
   void dispose() {
-    _debounce?.cancel();
     _name.dispose();
-    _q.dispose();
+    _search.dispose();
     super.dispose();
-  }
-
-  Future<void> _search(String q) async {
-    try {
-      final r = await _store.searchUsers(q);
-      if (mounted && q == _q.text.trim()) {
-        setState(() {
-          _results = r;
-          _searchError = null;
-        });
-      }
-    } on ApiException catch (e) {
-      if (mounted) setState(() => _searchError = e.message);
-    }
   }
 
   void _toggle(User u) => setState(() {
@@ -173,10 +116,10 @@ class _CreateGroupScreenState extends State<CreateGroupScreen> {
   @override
   Widget build(BuildContext context) {
     final c = context.dev;
-    final results = _results;
+    final results = _search.results;
     // Picked people stay listed even when the current search doesn't match them.
     final rows = [..._picked.values, ...?results?.where((u) => !_picked.containsKey(u.id))];
-    return _GroupPage(
+    return SimplePage(
       title: 'mkdir ~/groups/new',
       children: [
         DevField(
@@ -191,14 +134,10 @@ class _CreateGroupScreenState extends State<CreateGroupScreen> {
         ),
         const SizedBox(height: Space.lg),
         DevField(
-          controller: _q,
+          controller: _search.input,
           label: '--members',
           prompt: 'grep',
           hint: 'ชื่อ (2 ตัวขึ้นไป) หรืออีเมลเต็ม',
-          onChanged: (v) {
-            _debounce?.cancel();
-            _debounce = Timer(const Duration(milliseconds: 250), () => _search(v.trim()));
-          },
         ),
         const SizedBox(height: Space.sm),
         Text(
@@ -207,16 +146,6 @@ class _CreateGroupScreenState extends State<CreateGroupScreen> {
         ),
         const SizedBox(height: Space.lg),
         CommentLabel('members', trailing: '(${_picked.length + 1}/$_maxMembers)'),
-        if (_searchError != null)
-          Padding(
-            padding: const EdgeInsets.all(Space.md),
-            child: Text('error: $_searchError', style: TextStyle(color: c.danger)),
-          )
-        else if (results == null)
-          Padding(
-            padding: const EdgeInsets.all(Space.lg),
-            child: Center(child: BrailleSpinner(color: c.accent)),
-          ),
         for (final u in rows)
           DevRow(
             key: ValueKey(u.id),
@@ -229,6 +158,11 @@ class _CreateGroupScreenState extends State<CreateGroupScreen> {
                 style: TextStyle(color: _picked.containsKey(u.id) ? c.accent : c.comment),
               ),
             ),
+          ),
+        if (results == null || results.isEmpty)
+          Padding(
+            padding: const EdgeInsets.all(Space.md),
+            child: PeopleSearchNote(search: _search),
           ),
         const SizedBox(height: Space.xl),
         if (_error != null)
@@ -255,10 +189,6 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
   late final ChatStore _store = context.read<ChatStore>();
   bool _busy = false;
 
-  void _toast(String text) => ScaffoldMessenger.of(context)
-    ..hideCurrentSnackBar()
-    ..showSnackBar(SnackBar(content: Text(text), duration: const Duration(seconds: 2)));
-
   Future<bool> _run(Future<void> Function() action) async {
     if (_busy) return false;
     setState(() => _busy = true);
@@ -266,16 +196,11 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
       await action();
       return true;
     } on ApiException catch (e) {
-      if (mounted) _toast('error: ${e.message}');
+      if (mounted) _toast(context, 'error: ${e.message}');
       return false;
     } finally {
       if (mounted) setState(() => _busy = false);
     }
-  }
-
-  void _copy(String code) {
-    Clipboard.setData(ClipboardData(text: inviteText(code, appUrl: kIsWeb ? Uri.base : null)));
-    _toast('copied to clipboard');
   }
 
   Future<void> _reset() async {
@@ -285,7 +210,9 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
       message: 'ลิงก์เชิญเดิมจะใช้ไม่ได้ทันที คนที่อยู่ในกลุ่มแล้วไม่ได้รับผลกระทบ',
       confirm: 'reset',
     );
-    if (ok && await _run(() => _store.resetInvite(widget.conversationId)) && mounted) _toast('new invite ready');
+    if (ok && await _run(() => _store.resetInvite(widget.conversationId)) && mounted) {
+      _toast(context, 'new invite ready');
+    }
   }
 
   Future<void> _kick(User u) async {
@@ -321,7 +248,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
     final store = context.watch<ChatStore>();
     final conv = store.conversation(widget.conversationId);
     if (conv == null) {
-      return const _GroupPage(
+      return const SimplePage(
         title: 'group',
         children: [
           TerminalNote(command: 'stat group', lines: ['คุณไม่ได้อยู่ในกลุ่มนี้แล้ว']),
@@ -330,7 +257,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
     }
     final owner = conv.ownerId == store.me.id;
     final code = conv.inviteCode;
-    return _GroupPage(
+    return SimplePage(
       title: conv.name,
       children: [
         const CommentLabel('invite'),
@@ -345,10 +272,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
           runSpacing: Space.sm,
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
-            DevButton(
-              label: kIsWeb ? 'copy invite link' : 'copy invite code',
-              onPressed: code == null ? null : () => _copy(code),
-            ),
+            DevButton(label: copyInviteLabel, onPressed: code == null ? null : () => copyInvite(context, code)),
             if (owner) DevButton(kind: DevButtonKind.ghost, label: 'reset invite', onPressed: _busy ? null : _reset),
           ],
         ),

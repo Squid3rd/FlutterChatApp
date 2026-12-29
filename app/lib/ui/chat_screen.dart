@@ -1,12 +1,15 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
 import '../chat/commands.dart';
+import '../chat/markup.dart';
 import '../design/design.dart';
 import '../models.dart';
 import '../services/api_client.dart';
 import '../state/chat_store.dart';
+import '../state/tips.dart';
 import 'chat/composer.dart';
 import 'chat/message_extras.dart';
 import 'chat/rich_message.dart';
@@ -15,6 +18,9 @@ import 'group_screens.dart';
 import 'home_screen.dart' show handleOf;
 
 const _groupGap = Duration(minutes: 5);
+
+/// Below this log height (small phone with the keyboard up) a tip would push the messages out.
+const _minLogHeightForTip = 170.0;
 
 class ChatScreen extends StatefulWidget {
   const ChatScreen({super.key, required this.conversationId});
@@ -38,6 +44,17 @@ class _ChatScreenState extends State<ChatScreen> {
   String? _unreadAnchorId;
 
   Message? _editing;
+  bool _savingEdit = false;
+
+  /// What [_editing] says, or will say once the save in progress succeeds. Anything else typed is unsaved.
+  String _editBase = '';
+
+  /// What was in the composer before [_editing] took it over.
+  TextEditingValue _draft = TextEditingValue.empty;
+
+  /// The tip chosen for this visit; at most one per opened chat.
+  String? _tip;
+  bool _roomForTip = false;
 
   /// Scrolled up away from the newest message; drives the "↓ new" button.
   bool _away = false;
@@ -53,14 +70,21 @@ class _ChatScreenState extends State<ChatScreen> {
     _unreadAtOpen = _store.conversation(_cid)?.unread ?? 0;
     final cached = _store.messages(_cid);
     if (cached != null) _initialIds = cached.map((m) => m.id).toSet();
-    _store.loadMessages(_cid).then((_) {
-      final msgs = _store.messages(_cid) ?? const [];
+    _store.loadMessages(_cid);
+    _store.addListener(_onStoreChanged);
+    _store.tips.load();
+    _scroll.addListener(_onScroll);
+  }
+
+  /// Waits for the first successful load, whoever started it: this screen, `retry` or a reconnect.
+  void _onStoreChanged() {
+    if (!_store.messagesReady(_cid)) return;
+    _store.removeListener(_onStoreChanged);
+    final msgs = _store.messages(_cid) ?? const [];
+    setState(() {
       _initialIds ??= msgs.map((m) => m.id).toSet();
       _unreadAnchorId = _findUnreadAnchor(msgs);
-      _store.markRead(_cid);
-      if (mounted) setState(() {});
     });
-    _scroll.addListener(_onScroll);
   }
 
   /// Walks back from the newest message until [_unreadAtOpen] peer messages are counted.
@@ -84,6 +108,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
   @override
   void dispose() {
+    _store.removeListener(_onStoreChanged);
     if (_store.activeConversationId == _cid) _store.activeConversationId = null;
     _text.dispose();
     _focus.dispose();
@@ -108,8 +133,7 @@ class _ChatScreenState extends State<ChatScreen> {
   void _submit(String raw) {
     final editing = _editing;
     if (editing != null) {
-      _cancelEdit();
-      _guard(_store.edit(editing, raw));
+      _saveEdit(editing, raw);
       return;
     }
     switch (runCommand(raw, handle: handleOf(_store.me.name))) {
@@ -131,6 +155,7 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   void _send(String text) {
+    if (hasCodeFence(text)) _store.tips.markSeen(Tips.sendCode);
     HapticFeedback.lightImpact();
     _store.send(_cid, text);
     _text.clear();
@@ -138,8 +163,15 @@ class _ChatScreenState extends State<ChatScreen> {
     _toBottom();
   }
 
-  void _startEdit(Message m) {
+  Future<void> _startEdit(Message m) async {
+    if (_editing?.id == m.id) {
+      _focus.requestFocus();
+      return;
+    }
+    if (!await _confirmDiscardEdit() || !mounted) return;
+    if (_editing == null) _draft = _text.value.copyWith(composing: TextRange.empty);
     setState(() => _editing = m);
+    _editBase = m.text;
     _text.value = TextEditingValue(
       text: m.text,
       selection: TextSelection.collapsed(offset: m.text.length),
@@ -147,10 +179,103 @@ class _ChatScreenState extends State<ChatScreen> {
     _focus.requestFocus();
   }
 
-  void _cancelEdit() {
-    setState(() => _editing = null);
-    _text.clear();
+  /// True when no typed edit would be lost, or the user agrees to lose it.
+  Future<bool> _confirmDiscardEdit() async {
+    if (_editing == null || _text.text.trim() == _editBase.trim()) return true;
+    return showDevConfirm(
+      context,
+      title: 'discard edit',
+      message: 'ทิ้งการแก้ไขที่ยังไม่ได้บันทึก? ข้อความในแชทจะยังเป็นแบบเดิม',
+      confirm: 'discard',
+    );
   }
+
+  Future<void> _cancelEdit() async {
+    final editing = _editing;
+    // The edit may have been saved while the question was open.
+    if (await _confirmDiscardEdit() && mounted && editing != null && identical(_editing, editing)) _endEdit();
+  }
+
+  void _endEdit() {
+    setState(() => _editing = null);
+    _text.value = _draft;
+  }
+
+  Future<void> _saveEdit(Message m, String raw) async {
+    if (_savingEdit) return;
+    final messenger = ScaffoldMessenger.of(context); // the user may leave the chat before the answer
+    setState(() => _savingEdit = true);
+    _editBase = raw;
+    String? failure;
+    try {
+      await _store.edit(m, raw);
+    } catch (e) {
+      debugPrint('edit failed: $e');
+      failure = e is ApiException ? e.message : genericError;
+    }
+    if (mounted) setState(() => _savingEdit = false);
+
+    final stillEditing = mounted && identical(_editing, m);
+    if (failure != null) {
+      if (stillEditing) _editBase = m.text;
+      messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              'error: บันทึกการแก้ไขไม่สำเร็จ${stillEditing ? ' ข้อความยังอยู่ในช่องพิมพ์' : ' ข้อความยังเป็นแบบเดิม'}\n$failure',
+            ),
+          ),
+        );
+    } else if (stillEditing && _text.text == raw) {
+      // Anything typed since the save stays in edit mode, to be saved again.
+      _endEdit();
+    }
+  }
+
+  bool get _hasSentMessage =>
+      _store.messages(_cid)?.any((m) => !m.isSystem && !m.deleted && m.status == MessageStatus.sent) ?? false;
+
+  Hint? _currentHint() {
+    final tips = _store.tips;
+    if (_editing != null || suggestCommands(_text.text).isNotEmpty) return null;
+    final code = looksLikeUnfencedCode(_text.text);
+    if (code && tips.shouldShow(Tips.sendCode)) {
+      _tip ??= Tips.sendCode;
+    } else if (tips.shouldShow(Tips.messageActions) && _hasSentMessage) {
+      _tip ??= Tips.messageActions;
+    }
+
+    final tip = _tip;
+    if (tip == null || !tips.shouldShow(tip) || (tip == Tips.sendCode && !code)) return null;
+    return Hint(
+      id: tip,
+      text: tip == Tips.sendCode ? 'กำลังส่งโค้ด? ครอบด้วย ``` จะได้สีและปุ่ม copy' : messageActionsTip,
+      action: tip == Tips.sendCode
+          ? DevButton(kind: DevButtonKind.ghost, label: 'wrap as code', onPressed: _wrapAsCode)
+          : null,
+      onGotIt: () => tips.markSeen(tip),
+      onHideTips: tips.hideAll,
+    );
+  }
+
+  void _wrapAsCode() {
+    final (:text, :cursor) = wrapAsCode(_text.text, _text.selection.extentOffset);
+    _text.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: cursor),
+    );
+    _focus.requestFocus();
+  }
+
+  bool _dismissHint() {
+    if (!_roomForTip) return false;
+    final hint = _currentHint();
+    hint?.onGotIt();
+    return hint != null;
+  }
+
+  void _usedMessageActions() => _store.tips.markSeen(Tips.messageActions);
 
   Future<void> _confirmDelete(Message m) async {
     final ok = await showDevConfirm(
@@ -167,15 +292,29 @@ class _ChatScreenState extends State<ChatScreen> {
     // Webhooks can't clean up after themselves, so the group owner can.
     final ownedBot = m.botName != null && _store.conversation(_cid)?.ownerId == _store.me.id;
     return MessageActions(
-      onReact: (e) => _guard(_store.react(m, e)),
+      onReact: (e) {
+        _usedMessageActions();
+        _guard(_store.react(m, e));
+      },
       onCopy: () {
+        _usedMessageActions();
         Clipboard.setData(ClipboardData(text: m.text));
         ScaffoldMessenger.of(context)
           ..hideCurrentSnackBar()
           ..showSnackBar(const SnackBar(content: Text('copied to clipboard'), duration: Duration(seconds: 1)));
       },
-      onEdit: mine ? () => _startEdit(m) : null,
-      onDelete: mine || ownedBot ? () => _confirmDelete(m) : null,
+      onEdit: mine
+          ? () {
+              _usedMessageActions();
+              _startEdit(m);
+            }
+          : null,
+      onDelete: mine || ownedBot
+          ? () {
+              _usedMessageActions();
+              _confirmDelete(m);
+            }
+          : null,
       onHistory: m.edits.isEmpty ? null : () => _showHistory(m),
     );
   }
@@ -213,50 +352,83 @@ class _ChatScreenState extends State<ChatScreen> {
     final peerCount = msgs?.where((m) => m.senderId != store.me.id && !m.isSystem).length ?? 0;
     if (!_away) _seenPeerCount = peerCount;
     final newBelow = peerCount - _seenPeerCount;
+    final failed = store.messagesFailed(_cid);
+
+    final log = Stack(
+      children: [
+        Positioned.fill(
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 860),
+              child: failed && (msgs == null || msgs.isEmpty)
+                  ? _LoadError(title: title, onRetry: () => store.loadMessages(_cid))
+                  : msgs == null
+                  ? Center(
+                      child: BrailleSpinner(color: c.accent, size: TypeScale.title),
+                    )
+                  : msgs.isEmpty && typing == null
+                  ? _EmptyChat(conversation: conv, title: title, peer: peer, onQuick: _send)
+                  : _MessageLog(
+                      controller: _scroll,
+                      messages: msgs,
+                      me: store.me,
+                      peerLastRead: conv.peerLastRead,
+                      typing: typing,
+                      animateExcept: _initialIds ?? {for (final m in msgs) m.id},
+                      unreadAnchorId: _unreadAnchorId,
+                      unreadCount: _unreadAtOpen,
+                      loadingOlder: store.hasMore(_cid) && msgs.length >= 50,
+                      onRetry: store.retry,
+                      actionsFor: _actionsFor,
+                      onOpenActions: _usedMessageActions,
+                      onReact: (m, e) => _guard(store.react(m, e)),
+                      onHistory: _showHistory,
+                      nameOf: store.nameOf,
+                    ),
+            ),
+          ),
+        ),
+        Positioned(
+          right: Space.lg,
+          bottom: Space.md,
+          child: _JumpButton(visible: _away, newCount: newBelow, onTap: _toBottom),
+        ),
+      ],
+    );
 
     return Scaffold(
       body: SafeArea(
         child: Column(
           children: [
             _ChatHeader(conversation: conv, title: title, peer: peer, typing: typing),
+            if (failed && msgs != null && msgs.isNotEmpty)
+              Center(
+                heightFactor: 1,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 860),
+                  child: LoadErrorBar(message: _loadFailed, onRetry: () => store.loadMessages(_cid)),
+                ),
+              ),
             Expanded(
-              child: Stack(
-                children: [
-                  Positioned.fill(
-                    child: Center(
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 860),
-                        child: msgs == null
-                            ? Center(
-                                child: BrailleSpinner(color: c.accent, size: TypeScale.title),
-                              )
-                            : msgs.isEmpty && typing == null
-                            ? _EmptyChat(conversation: conv, title: title, peer: peer, onQuick: _send)
-                            : _MessageLog(
-                                controller: _scroll,
-                                messages: msgs,
-                                me: store.me,
-                                peerLastRead: conv.peerLastRead,
-                                typing: typing,
-                                animateExcept: _initialIds ?? const {},
-                                unreadAnchorId: _unreadAnchorId,
-                                unreadCount: _unreadAtOpen,
-                                loadingOlder: store.hasMore(_cid) && msgs.length >= 50,
-                                onRetry: store.retry,
-                                actionsFor: _actionsFor,
-                                onReact: (m, e) => _guard(store.react(m, e)),
-                                onHistory: _showHistory,
-                                nameOf: store.nameOf,
-                              ),
-                      ),
-                    ),
-                  ),
-                  Positioned(
-                    right: Space.lg,
-                    bottom: Space.md,
-                    child: _JumpButton(visible: _away, newCount: newBelow, onTap: _toBottom),
-                  ),
-                ],
+              child: LayoutBuilder(
+                builder: (context, box) {
+                  _roomForTip = box.maxHeight >= _minLogHeightForTip;
+                  return Column(
+                    children: [
+                      Expanded(child: log),
+                      if (_roomForTip)
+                        ConstrainedBox(
+                          constraints: BoxConstraints(maxHeight: box.maxHeight),
+                          child: SingleChildScrollView(
+                            child: ListenableBuilder(
+                              listenable: Listenable.merge([_text, store.tips]),
+                              builder: (context, _) => HintBar(hint: _currentHint()),
+                            ),
+                          ),
+                        ),
+                    ],
+                  );
+                },
               ),
             ),
             Composer(
@@ -266,13 +438,38 @@ class _ChatScreenState extends State<ChatScreen> {
               onSubmit: _submit,
               onTyping: () => store.typing(_cid),
               editing: _editing,
+              savingEdit: _savingEdit,
               onCancelEdit: _cancelEdit,
+              onEscape: _dismissHint,
             ),
           ],
         ),
       ),
     );
   }
+}
+
+const _loadFailed = 'โหลดข้อความไม่สำเร็จ ตรวจอินเทอร์เน็ตแล้วลองใหม่';
+
+class _LoadError extends StatelessWidget {
+  const _LoadError({required this.title, required this.onRetry});
+  final String title;
+  final Future<void> Function() onRetry;
+
+  @override
+  Widget build(BuildContext context) => Center(
+    child: SingleChildScrollView(
+      padding: const EdgeInsets.all(Space.xl),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 420),
+        child: TerminalNote(
+          command: 'cat ~/chats/${handleOf(title)}.log',
+          error: _loadFailed,
+          action: RetryButton(kind: DevButtonKind.primary, onRetry: onRetry),
+        ),
+      ),
+    ),
+  );
 }
 
 class _JumpButton extends StatelessWidget {
@@ -482,6 +679,7 @@ class _MessageLog extends StatelessWidget {
     required this.loadingOlder,
     required this.onRetry,
     required this.actionsFor,
+    required this.onOpenActions,
     required this.onReact,
     required this.onHistory,
     required this.nameOf,
@@ -498,6 +696,7 @@ class _MessageLog extends StatelessWidget {
   final bool loadingOlder;
   final ValueChanged<Message> onRetry;
   final MessageActions Function(Message) actionsFor;
+  final VoidCallback onOpenActions;
   final void Function(Message, String) onReact;
   final ValueChanged<Message> onHistory;
   final String Function(String) nameOf;
@@ -639,11 +838,18 @@ class _MessageLog extends StatelessWidget {
       header: it.startsGroup
           ? _Header(handle: mine ? 'you' : sender, color: color, time: clock(m.createdAt), bot: m.botName != null)
           : null,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onLongPress: interactive ? () => showMessageActions(context, actions) : null,
-        child: body,
-      ),
+      child: body,
+    );
+    // Around the whole row: the text alone is a tiny target for a short message.
+    line = GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onLongPress: interactive
+          ? () {
+              onOpenActions();
+              showMessageActions(context, actions);
+            }
+          : null,
+      child: line,
     );
     if (interactive && hasHardwareKeyboard) line = HoverActions(actions: actions, child: line);
     return animate ? _NewLine(key: key, color: color, child: line) : KeyedSubtree(key: key, child: line);
@@ -822,11 +1028,25 @@ class _MessageBody extends StatelessWidget {
           ),
         ),
       if (mine && failed)
-        GestureDetector(
+        DevPressable(
           onTap: onRetry,
-          child: Text(
-            '✗ failed · แตะเพื่อลองใหม่',
-            style: TextStyle(fontSize: TypeScale.caption, color: c.danger),
+          semanticLabel: 'ส่งไม่สำเร็จ ลองส่งใหม่',
+          builder: (context, s) => ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 44),
+            child: Align(
+              alignment: Alignment.bottomLeft, // in line with the last line of the message
+              widthFactor: 1,
+              heightFactor: 1,
+              child: Text(
+                '✗ failed · แตะเพื่อลองใหม่',
+                style: TextStyle(
+                  fontSize: TypeScale.caption,
+                  color: c.danger,
+                  decoration: s.active ? TextDecoration.underline : null,
+                  decorationColor: c.danger,
+                ),
+              ),
+            ),
           ),
         )
       else if (mine && sending)
@@ -915,6 +1135,7 @@ class _EmptyChat extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final peer = this.peer;
+    final invite = conversation.memberIds.length == 1 ? conversation.inviteCode : null;
     final quick = ['สวัสดี', if (peer != null) 'ว่างคุยไหม?', 'hello, world'];
     return Center(
       child: SingleChildScrollView(
@@ -935,21 +1156,26 @@ class _EmptyChat extends StatelessWidget {
                 lines: [
                   '(empty)',
                   if (peer != null && peer.bio.isNotEmpty) '// ${peer.bio}',
-                  if (peer == null)
+                  if (invite != null)
+                    'ห้องพร้อมแล้ว ส่ง${kIsWeb ? 'ลิงก์' : 'รหัส'}นี้ชวนเพื่อนเข้ากลุ่ม'
+                  else if (peer == null)
                     'ห้องพร้อมแล้ว กด [ info ] เพื่อชวนเพื่อนเข้ากลุ่ม'
                   else
                     'ยังไม่มีข้อความ เริ่มทักก่อนได้เลย หรือพิมพ์ /help',
                 ],
               ),
               const SizedBox(height: Space.xl),
-              Wrap(
-                spacing: Space.sm,
-                runSpacing: Space.sm,
-                children: [
-                  for (final q in quick)
-                    DevButton(kind: DevButtonKind.ghost, label: 'echo "$q"', onPressed: () => onQuick(q)),
-                ],
-              ),
+              if (invite != null)
+                DevButton(label: copyInviteLabel, onPressed: () => copyInvite(context, invite))
+              else
+                Wrap(
+                  spacing: Space.sm,
+                  runSpacing: Space.sm,
+                  children: [
+                    for (final q in quick)
+                      DevButton(kind: DevButtonKind.ghost, label: 'echo "$q"', onPressed: () => onQuick(q)),
+                  ],
+                ),
             ],
           ),
         ),

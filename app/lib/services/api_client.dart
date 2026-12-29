@@ -16,16 +16,64 @@ String get apiBaseUrl {
   return 'http://localhost:8088';
 }
 
+const genericError = 'ทำรายการไม่สำเร็จ ลองใหม่อีกครั้ง';
+
+/// Backend error texts (`writeError` in backend/internal/api) in the user's language.
+/// Anything missing here, or reworded in the backend, falls back to [genericError].
+const _serverErrors = {
+  // auth & profile
+  'wrong email or password': 'อีเมลหรือรหัสผ่านไม่ถูกต้อง',
+  'this email is already registered': 'อีเมลนี้มีบัญชีแล้ว ลอง login แทน',
+  'too many attempts, try again in 15 minutes': 'ลองหลายครั้งเกินไป รอ 15 นาทีแล้วลองใหม่',
+  'invalid email': 'รูปแบบอีเมลไม่ถูกต้อง ตรวจแล้วลองใหม่',
+  'name must be 1-40 characters': 'ชื่อต้องมี 1-40 ตัวอักษร',
+  'bio must be at most 140 characters': 'bio ยาวได้ไม่เกิน 140 ตัวอักษร',
+  'password must be at least 6 characters': 'รหัสผ่านต้องมีอย่างน้อย 6 ตัวอักษร',
+  'new password must be at least 6 characters': 'รหัสใหม่ต้องมีอย่างน้อย 6 ตัวอักษร',
+  'current password is incorrect': 'รหัสผ่านปัจจุบันไม่ถูกต้อง',
+  'missing token': _sessionExpired,
+  'invalid or expired token': _sessionExpired,
+  'user no longer exists': 'ไม่พบบัญชีนี้แล้ว ออกจากระบบแล้ว login ใหม่',
+  // chats & messages
+  'user not found': 'ไม่พบผู้ใช้นี้แล้ว',
+  'conversation not found': 'ไม่พบแชทนี้ หรือคุณไม่ได้อยู่ในแชทนี้แล้ว',
+  'message not found': 'ไม่พบข้อความนี้แล้ว',
+  'message was deleted': 'ข้อความนี้ถูกลบไปแล้ว',
+  'message must be 1-4000 characters': 'ข้อความต้องมี 1-4000 ตัวอักษร',
+  'message is empty': 'ข้อความว่างอยู่ พิมพ์ข้อความก่อนส่ง',
+  'message is too long': 'ข้อความยาวเกิน 4000 ตัวอักษร แบ่งส่งเป็นหลายข้อความ',
+  'could not save message': 'ส่งข้อความไม่สำเร็จ ลองใหม่อีกครั้ง',
+  'message changed meanwhile, try again': 'ข้อความนี้เพิ่งถูกเปลี่ยน ลองใหม่อีกครั้ง',
+  'you can only change your own messages': 'แก้หรือลบได้เฉพาะข้อความของคุณเอง',
+  // groups & webhooks
+  'invite is invalid or was reset': 'ลิงก์เชิญนี้ใช้ไม่ได้แล้ว ขอลิงก์ใหม่จากคนในกลุ่ม',
+  'this group is full': 'กลุ่มนี้เต็มแล้ว (50 คน)',
+  'group name must be 1-40 characters': 'ชื่อกลุ่มต้องมี 1-40 ตัวอักษร',
+  'a group can have at most 50 members': 'กลุ่มมีสมาชิกได้ไม่เกิน 50 คน',
+  'some users were not found': 'ไม่พบผู้ใช้บางคน เลือกสมาชิกใหม่อีกครั้ง',
+  'only the group owner can do this': 'เฉพาะเจ้าของกลุ่มเท่านั้นที่ทำได้',
+  'group changed meanwhile, try again': 'กลุ่มเพิ่งมีการเปลี่ยนแปลง ลองใหม่อีกครั้ง',
+  'member not found': 'คนนี้ไม่ได้อยู่ในกลุ่มแล้ว',
+  'webhook name must be 1-40 characters': 'ชื่อ webhook ต้องมี 1-40 ตัวอักษร',
+  'a group can have at most 10 webhooks': 'กลุ่มมี webhook ได้ไม่เกิน 10 อัน ลบอันเก่าก่อน',
+  'webhook not found': 'ไม่พบ webhook นี้แล้ว',
+};
+const _sessionExpired = 'การเข้าสู่ระบบหมดอายุ ออกจากระบบแล้ว login ใหม่';
+
 class ApiException implements Exception {
   ApiException(this.message, [this.statusCode]);
   final String message;
+
+  /// Null when the answer did not come from our backend: no connection, or a proxy's or captive portal's page.
   final int? statusCode;
   @override
   String toString() => message;
 }
 
 class ApiClient {
-  final _http = http.Client();
+  ApiClient([http.Client? client]) : _http = client ?? http.Client();
+
+  final http.Client _http;
   String? token;
 
   Uri _uri(String path, [Map<String, String>? query]) => Uri.parse('$apiBaseUrl$path').replace(queryParameters: query);
@@ -42,12 +90,16 @@ class ApiClient {
     } catch (_) {
       throw ApiException('เชื่อมต่อเซิร์ฟเวอร์ไม่ได้ ลองใหม่อีกครั้ง');
     }
-    final body = res.body.isEmpty ? null : jsonDecode(utf8.decode(res.bodyBytes));
+    final dynamic body;
+    try {
+      body = res.bodyBytes.isEmpty ? null : jsonDecode(utf8.decode(res.bodyBytes));
+    } on FormatException {
+      // Not our backend talking: a proxy's error page or a captive portal, possibly even with status 200.
+      throw ApiException(genericError);
+    }
     if (res.statusCode >= 400) {
-      final msg = body is Map && body['error'] is String
-          ? body['error'] as String
-          : 'เกิดข้อผิดพลาด (${res.statusCode})';
-      throw ApiException(msg, res.statusCode);
+      final error = body is Map ? body['error'] : null;
+      throw ApiException(_serverErrors[error] ?? genericError, error is String ? res.statusCode : null);
     }
     return body;
   }
@@ -134,6 +186,8 @@ class ApiClient {
         await _get('/api/conversations/$conversationId/messages', {'limit': '$limit', 'before': ?before}) as List;
     return list.map((e) => Message.fromJson(e as Map<String, dynamic>)).toList();
   }
+
+  Future<void> markRead(String conversationId) => _post('/api/conversations/$conversationId/read');
 
   Future<Message> toggleReaction(String messageId, String emoji) async =>
       Message.fromJson(await _post('/api/messages/$messageId/reactions', {'emoji': emoji}) as Map<String, dynamic>);

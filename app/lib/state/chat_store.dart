@@ -6,18 +6,22 @@ import 'package:flutter/foundation.dart';
 import '../models.dart';
 import '../services/api_client.dart';
 import '../services/socket_service.dart';
+import 'tips.dart';
 
 /// All chat state for the logged-in user: conversations, messages, presence, typing.
 class ChatStore extends ChangeNotifier {
   ChatStore({required this.api, required this.me}) {
     users[me.id] = me;
-    socket = SocketService(token: api.token!, onEvent: _onEvent, onReconnected: _resync);
-    socket.connected.addListener(notifyListeners);
+    socket = SocketService(token: api.token!, onEvent: _onEvent, onConnected: _onConnected);
+    socket.connected.addListener(_onConnectionChanged);
   }
+
+  static const _pageSize = 50;
 
   final ApiClient api;
   final User me;
   late final SocketService socket;
+  late final tips = Tips(me.id);
 
   final Map<String, User> users = {};
   final Map<String, Conversation> _conversations = {};
@@ -31,14 +35,42 @@ class ChatStore extends ChangeNotifier {
   final Map<String, String> _formerNames = {};
   final Set<String> _loadingOlder = {};
 
-  bool loadingConversations = true;
-  String? error;
+  bool _conversationsLoaded = false;
+  bool _conversationsFailed = false;
+  int _conversationsRequest = 0;
+  final Set<String> _messagesFailed = {};
+
+  /// Number of the newest [loadMessages] call, and of the newest one that succeeded.
+  final Map<String, int> _messagesRequest = {};
+  final Map<String, int> _messagesLoaded = {};
+
+  /// For every message request in flight: what changed since it was sent, by message id.
+  /// The response may have been read before those changes.
+  final Map<String, List<Map<String, Message>>> _inFlight = {};
+
+  /// Conversations whose list has followed every event since it was loaded.
+  final Set<String> _synced = {};
+
+  int _connectionEpoch = 0;
   String? activeConversationId;
   Timer? _typingSweep;
   DateTime _lastTypingSent = DateTime.fromMillisecondsSinceEpoch(0);
   bool _disposed = false;
 
   bool get connected => socket.connected.value;
+
+  /// No answer yet from the first load.
+  bool get loadingConversations => !_conversationsLoaded && !_conversationsFailed;
+
+  /// The latest load failed. What was loaded before, if anything, is still there.
+  bool get conversationsFailed => _conversationsFailed;
+  bool messagesFailed(String conversationId) => _messagesFailed.contains(conversationId);
+
+  /// The latest load succeeded, so the newest messages are in the list.
+  bool messagesReady(String conversationId) {
+    final loaded = _messagesLoaded[conversationId];
+    return loaded != null && loaded == _messagesRequest[conversationId];
+  }
 
   List<Conversation> get conversations {
     final list = _conversations.values.where((c) => c.isGroup || c.lastMessage != null).toList()
@@ -69,20 +101,27 @@ class ChatStore extends ChangeNotifier {
   Future<void> refreshConversations() async {
     // Only groups known before the request can be judged stale; one may be joined while it's in flight.
     final known = _conversations.keys.toSet();
+    final request = ++_conversationsRequest;
     try {
       final list = await api.conversations();
       final ids = {for (final j in list) _merge(j).id};
       // Groups we were removed from while offline. The backend lists at most 200 conversations.
       if (list.length < 200) {
-        _conversations.removeWhere((id, c) => c.isGroup && known.contains(id) && !ids.contains(id));
+        for (final id in known.difference(ids)) {
+          if (_conversations[id]?.isGroup ?? false) _drop(id);
+        }
       }
-      error = null;
-    } on ApiException catch (e) {
-      error = e.message;
-    } finally {
-      loadingConversations = false;
-      _notify();
+      // The response may have been read before our last read mark.
+      final active = _conversations[activeConversationId];
+      if (active != null && active.unread > 0) _markReadIfShown(active.id);
+      _conversationsLoaded = true;
+      _conversationsFailed = false;
+    } catch (e) {
+      // Anything, including a malformed response, must end up as a visible error and not as "no chats".
+      debugPrint('conversations: load failed: $e');
+      if (request == _conversationsRequest) _conversationsFailed = true;
     }
+    _notify();
   }
 
   Future<void> refreshUsers() async {
@@ -166,40 +205,135 @@ class ChatStore extends ChangeNotifier {
   }
 
   void _forget(String conversationId) {
-    _conversations.remove(conversationId);
-    _messages.remove(conversationId);
-    _typing.remove(conversationId);
+    _drop(conversationId);
     _notify();
   }
 
+  void _drop(String conversationId) {
+    _conversations.remove(conversationId);
+    _messages.remove(conversationId);
+    _messagesFailed.remove(conversationId);
+    _messagesLoaded.remove(conversationId);
+    _inFlight.remove(conversationId); // responses still on their way are ignored
+    _synced.remove(conversationId);
+    _typing.remove(conversationId);
+  }
+
+  /// Loads the newest messages and merges them into what is already there.
   Future<void> loadMessages(String conversationId) async {
+    final request = _messagesRequest[conversationId] = (_messagesRequest[conversationId] ?? 0) + 1;
+    final changes = _trackChanges(conversationId);
+    final epoch = _connectionEpoch;
+    final wasConnected = connected;
+    final List<Message> page;
     try {
-      final list = await api.messages(conversationId);
-      // Keep any optimistic messages still in flight.
-      final pending = (_messages[conversationId] ?? []).where((m) => m.status != MessageStatus.sent);
-      _messages[conversationId] = [...list, ...pending];
-      _hasMore[conversationId] = list.length >= 50;
+      page = await api.messages(conversationId, limit: _pageSize);
+    } catch (e) {
+      debugPrint('messages: load failed: $e');
+      if (_untrack(conversationId, changes) && request == _messagesRequest[conversationId]) {
+        _messagesFailed.add(conversationId);
+      }
       _notify();
-    } on ApiException catch (e) {
-      error = e.message;
-      _notify();
+      return;
+    }
+    // Dropped meanwhile, or a newer load was faster.
+    if (!_untrack(conversationId, changes) || (_messagesLoaded[conversationId] ?? 0) > request) return;
+
+    // Older history may only stay if no event was missed since it was loaded. Otherwise it may have gaps, or show
+    // text that was edited or deleted since; scrolling up loads it again.
+    _mergePage(conversationId, page, changes, keepOlder: _synced.contains(conversationId));
+    if (wasConnected && connected && epoch == _connectionEpoch) _synced.add(conversationId);
+    _messagesLoaded[conversationId] = request;
+    if (request == _messagesRequest[conversationId]) _messagesFailed.remove(conversationId);
+    _markReadIfShown(conversationId);
+    _notify();
+  }
+
+  /// Puts the server's newest [page] in place of the same stretch of the list. [changes] wins over [page].
+  void _mergePage(String conversationId, List<Message> page, Map<String, Message> changes, {required bool keepOlder}) {
+    final current = _messages[conversationId] ?? const <Message>[];
+    final byId = {
+      for (final m in current)
+        if (m.status == MessageStatus.sent && !m.isSystem) m.id: m,
+    };
+    final pageIds = {for (final m in page) m.id};
+    final wholeHistory = page.length < _pageSize;
+    // Ids are Mongo ObjectIDs, and the backend orders messages by them.
+    bool beforePage(String id) => id.compareTo(page.first.id) < 0;
+
+    final older = [
+      if (!wholeHistory && keepOlder)
+        for (final m in byId.values)
+          if (beforePage(m.id)) m,
+    ];
+    final merged = [...older, for (final m in page) _newest(m, byId[m.id], changes)];
+
+    final notInPage = [
+      for (final MapEntry(key: id, value: m) in changes.entries)
+        if (!m.isSystem && !pageIds.contains(id) && (wholeHistory || !beforePage(id))) byId[id] ?? m,
+    ];
+    for (final m in notInPage) {
+      merged.insert(merged.lastIndexWhere((x) => x.id.compareTo(m.id) < 0) + 1, m);
+    }
+
+    _messages[conversationId] = [
+      ...merged,
+      for (final m in current)
+        if (m.status != MessageStatus.sent || (m.isSystem && changes.containsKey(m.id))) m,
+    ];
+    if (older.isEmpty) _hasMore[conversationId] = !wholeHistory;
+  }
+
+  /// Keeps the [existing] object, because widgets and edits in progress refer to it.
+  Message _newest(Message loaded, Message? existing, Map<String, Message> changes) {
+    final changed = changes[loaded.id];
+    if (existing == null) return changed ?? loaded;
+    if (changed == null) existing.applyFrom(loaded);
+    return existing;
+  }
+
+  Map<String, Message> _trackChanges(String conversationId) {
+    final changes = <String, Message>{};
+    (_inFlight[conversationId] ??= []).add(changes);
+    return changes;
+  }
+
+  /// False when the conversation was dropped since [_trackChanges].
+  bool _untrack(String conversationId, Map<String, Message> changes) {
+    final requests = _inFlight[conversationId];
+    if (requests == null) return false;
+    final before = requests.length;
+    requests.removeWhere((r) => identical(r, changes));
+    return requests.length < before;
+  }
+
+  void _recordChange(Message m) {
+    for (final changes in _inFlight[m.conversationId] ?? const <Map<String, Message>>[]) {
+      changes[m.id] = m;
     }
   }
 
+  Message? _oldestSent(String conversationId) =>
+      _messages[conversationId]?.where((m) => m.status == MessageStatus.sent && !m.isSystem).firstOrNull;
+
   Future<void> loadOlder(String conversationId) async {
-    final current = _messages[conversationId];
-    if (current == null || current.isEmpty || !hasMore(conversationId)) return;
+    final oldest = _oldestSent(conversationId);
+    if (oldest == null || !hasMore(conversationId)) return;
     if (!_loadingOlder.add(conversationId)) return;
+    final changes = _trackChanges(conversationId);
+    List<Message>? older;
     try {
-      final oldest = current.firstWhere((m) => m.status == MessageStatus.sent, orElse: () => current.first);
-      final older = await api.messages(conversationId, before: oldest.id);
-      _messages[conversationId] = [...older, ...current];
-      _hasMore[conversationId] = older.length >= 50;
-      _notify();
+      older = await api.messages(conversationId, before: oldest.id, limit: _pageSize);
     } on ApiException catch (_) {
     } finally {
       _loadingOlder.remove(conversationId);
     }
+    final kept = _untrack(conversationId, changes);
+    // A reload may have dropped the history this page belongs to.
+    if (older == null || !kept || _oldestSent(conversationId)?.id != oldest.id) return;
+    _messages[conversationId] = [for (final m in older) _newest(m, null, changes), ..._messages[conversationId]!];
+    _hasMore[conversationId] = older.length >= _pageSize;
+    _notify();
   }
 
   void send(String conversationId, String text) {
@@ -280,33 +414,38 @@ class ChatStore extends ChangeNotifier {
 
   /// Adds a local-only line to a conversation (command output, errors). It disappears on reload.
   void addSystemLine(String conversationId, String text) {
-    (_messages[conversationId] ??= []).add(
-      Message(
-        id: 'sys${DateTime.now().microsecondsSinceEpoch}',
-        conversationId: conversationId,
-        senderId: Message.systemSender,
-        text: text,
-        createdAt: DateTime.now(),
-      ),
+    final line = Message(
+      id: 'sys${DateTime.now().microsecondsSinceEpoch}',
+      conversationId: conversationId,
+      senderId: Message.systemSender,
+      text: text,
+      createdAt: DateTime.now(),
     );
+    (_messages[conversationId] ??= []).add(line);
+    _recordChange(line);
     _notify();
   }
 
   void _applyUpdate(Message updated) {
     final existing = _messages[updated.conversationId]?.where((x) => x.id == updated.id).firstOrNull;
     existing?.applyFrom(updated);
+    _recordChange(existing ?? updated);
     final c = _conversations[updated.conversationId];
     if (c?.lastMessage?.id == updated.id) c!.lastMessage!.applyFrom(updated);
     _notify();
   }
 
-  void markRead(String conversationId) {
+  /// The only place that decides a chat has been read: it is open and shows its newest messages.
+  void _markReadIfShown(String conversationId) {
+    if (activeConversationId != conversationId || !messagesReady(conversationId)) return;
     final c = _conversations[conversationId];
     if (c != null && c.unread > 0) {
       c.unread = 0;
       _notify();
     }
-    socket.send({'type': 'read', 'conversationId': conversationId});
+    if (socket.send({'type': 'read', 'conversationId': conversationId})) return;
+    // If this fails too, the resync after the next connect marks it again.
+    api.markRead(conversationId).catchError((Object e) => debugPrint('read mark failed: $e'));
   }
 
   // ---------- realtime events ----------
@@ -355,17 +494,24 @@ class ChatStore extends ChangeNotifier {
 
   void _applyIncoming(Message m, String? clientId) {
     final list = _messages[m.conversationId];
-    if (list != null) {
-      final pendingIdx = clientId == null ? -1 : list.indexWhere((x) => x.clientId == clientId);
-      if (pendingIdx >= 0) {
-        list[pendingIdx]
-          ..id = m.id
-          ..createdAt = m.createdAt
-          ..status = MessageStatus.sent;
-      } else if (!list.any((x) => x.id == m.id)) {
-        list.add(m);
+    final sameId = list?.indexWhere((x) => x.id == m.id) ?? -1;
+    final pending = clientId == null ? null : list?.where((x) => x.clientId == clientId).firstOrNull;
+    if (list != null && pending != null) {
+      pending
+        ..id = m.id
+        ..createdAt = m.createdAt
+        ..status = MessageStatus.sent;
+      // A reload got here before this confirmation: keep one copy, in the reloaded place.
+      if (sameId >= 0 && !identical(list[sameId], pending)) {
+        pending.applyFrom(list[sameId]);
+        list.removeWhere((x) => identical(x, pending));
+        list[list.indexWhere((x) => x.id == m.id)] = pending;
       }
+    } else if (sameId < 0) {
+      list?.add(m);
     }
+    // Also when one load already brought it: the answer to another may have been read before it was stored.
+    _recordChange(pending ?? (sameId < 0 ? m : list![sameId]));
     final mine = m.senderId == me.id;
     if (_typing[m.conversationId]?.userId == m.senderId) _typing.remove(m.conversationId);
 
@@ -377,11 +523,8 @@ class ChatStore extends ChangeNotifier {
     }
     _touchConversation(m.conversationId, m);
     if (!mine) {
-      if (activeConversationId == m.conversationId) {
-        markRead(m.conversationId);
-      } else {
-        c.unread++;
-      }
+      c.unread++;
+      _markReadIfShown(m.conversationId);
     }
     _notify();
   }
@@ -404,12 +547,29 @@ class ChatStore extends ChangeNotifier {
     }
   }
 
-  /// After a reconnect, refetch anything we may have missed.
+  void _onConnectionChanged() {
+    if (!connected) {
+      _connectionEpoch++;
+      _synced.clear();
+    }
+    _notify();
+  }
+
+  void _onConnected({required bool missedEvents}) {
+    if (missedEvents || _conversationsFailed || _messagesFailed.isNotEmpty) {
+      _resync();
+    } else if (activeConversationId case final id?) {
+      // Opened before the socket was up, so messages since then were not delivered.
+      if (!_synced.contains(id)) loadMessages(id);
+    }
+  }
+
+  /// Refetches anything that failed or that we may have missed.
   void _resync() {
     refreshConversations();
     refreshUsers();
-    final active = activeConversationId;
-    if (active != null) loadMessages(active);
+    final stale = {..._messagesFailed, ?activeConversationId};
+    stale.forEach(loadMessages);
   }
 
   void _notify() {
@@ -420,7 +580,8 @@ class ChatStore extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _typingSweep?.cancel();
-    socket.connected.removeListener(notifyListeners);
+    tips.dispose();
+    socket.connected.removeListener(_onConnectionChanged);
     socket.dispose();
     super.dispose();
   }

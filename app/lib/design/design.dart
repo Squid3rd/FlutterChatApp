@@ -3,6 +3,7 @@ library;
 
 export 'chrome.dart';
 export 'controls.dart';
+export 'hint_bar.dart';
 export 'identicon.dart';
 export 'primitives.dart';
 export 'theme.dart';

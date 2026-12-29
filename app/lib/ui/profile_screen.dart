@@ -8,6 +8,7 @@ import '../design/gallery.dart';
 import '../services/api_client.dart';
 import '../state/chat_store.dart';
 import '../state/session.dart';
+import 'help_screen.dart';
 import 'home_screen.dart' show handleOf;
 
 /// Edit your profile as if it were a config file.
@@ -25,6 +26,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
   final _current = TextEditingController();
   final _next = TextEditingController();
 
+  late (String, String) _typed;
+
   bool _saving = false;
   String? _saveError;
   bool _justSaved = false;
@@ -38,11 +41,20 @@ class _ProfileScreenState extends State<ProfileScreen> {
   @override
   void initState() {
     super.initState();
+    _typed = (_name.text, _bio.text);
     _name.addListener(_onEdit);
     _bio.addListener(_onEdit);
   }
 
-  void _onEdit() => setState(() => _justSaved = false);
+  void _onEdit() {
+    final typed = (_name.text, _bio.text);
+    if (typed == _typed) return; // only the cursor moved
+    _typed = typed;
+    setState(() {
+      _justSaved = false;
+      _saveError = null;
+    });
+  }
 
   @override
   void dispose() {
@@ -80,6 +92,16 @@ class _ProfileScreenState extends State<ProfileScreen> {
     setState(() => _saveError = null);
   }
 
+  Future<void> _confirmLeave() async {
+    final ok = await showDevConfirm(
+      context,
+      title: 'unsaved changes',
+      message: 'ยังไม่ได้บันทึกการแก้ไข ออกจากหน้านี้แล้วข้อมูลที่แก้จะหายไป',
+      confirm: 'discard',
+    );
+    if (ok && mounted) Navigator.pop(context);
+  }
+
   Future<void> _changePassword() async {
     if (_next.text.length < 6) {
       setState(() => _pwError = 'รหัสใหม่ต้องมีอย่างน้อย 6 ตัวอักษร');
@@ -106,7 +128,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
     final ok = await showDevConfirm(
       context,
       title: 'logout',
-      message: 'ออกจากระบบบนเครื่องนี้? ข้อความทั้งหมดยังอยู่ครบ เข้าสู่ระบบใหม่ได้ทุกเมื่อ',
+      message:
+          'ออกจากระบบบนเครื่องนี้? ข้อความทั้งหมดยังอยู่ครบ เข้าสู่ระบบใหม่ได้ทุกเมื่อ'
+          '${_dirty ? ' แต่ข้อมูลโปรไฟล์ที่แก้และยังไม่ได้บันทึกจะหายไป' : ''}',
       confirm: 'logout',
     );
     if (!ok || !mounted) return;
@@ -120,7 +144,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
     final c = context.dev;
     final me = context.watch<ChatStore>().me;
 
-    return CallbackShortcuts(
+    final page = CallbackShortcuts(
       bindings: {
         const SingleActivator(LogicalKeyboardKey.keyS, control: true): _save,
         const SingleActivator(LogicalKeyboardKey.keyS, meta: true): _save,
@@ -264,17 +288,22 @@ class _ProfileScreenState extends State<ProfileScreen> {
                             ),
                           ),
                           const SizedBox(height: Space.lg),
+                          if (_saveError != null)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: Space.sm),
+                              child: Semantics(
+                                liveRegion: true,
+                                child: Text(
+                                  'error: $_saveError',
+                                  style: TextStyle(fontSize: TypeScale.small, color: c.danger, height: 1.5),
+                                ),
+                              ),
+                            ),
                           Row(
                             children: [
                               AnimatedSwitcher(
                                 duration: Motion.of(context, Motion.base),
-                                child: _saveError != null
-                                    ? Text(
-                                        'error: $_saveError',
-                                        key: const ValueKey('err'),
-                                        style: TextStyle(fontSize: TypeScale.small, color: c.danger),
-                                      )
-                                    : _justSaved
+                                child: _justSaved
                                     ? Text(
                                         '✓ saved',
                                         key: const ValueKey('ok'),
@@ -345,6 +374,19 @@ class _ProfileScreenState extends State<ProfileScreen> {
                             ),
                           ),
                           const SizedBox(height: Space.xxl),
+                          const CommentLabel('help'),
+                          const SizedBox(height: Space.sm),
+                          Align(
+                            alignment: Alignment.centerLeft,
+                            child: DevButton(
+                              kind: DevButtonKind.ghost,
+                              label: 'open help',
+                              onPressed: () =>
+                                  Navigator.of(context)
+                                      .push(MaterialPageRoute<void>(builder: (_) => const HelpScreen())),
+                            ),
+                          ),
+                          const SizedBox(height: Space.xl),
                           const CommentLabel('session'),
                           const SizedBox(height: Space.sm),
                           Align(
@@ -377,6 +419,13 @@ class _ProfileScreenState extends State<ProfileScreen> {
           ),
         ),
       ),
+    );
+    return PopScope(
+      canPop: !_dirty,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _confirmLeave();
+      },
+      child: page,
     );
   }
 

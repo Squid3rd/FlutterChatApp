@@ -36,6 +36,18 @@ void _addText(List<Block> out, String s) {
   if (trimmed.isNotEmpty) out.add(TextBlock(trimmed));
 }
 
+/// True when [text] has a fence, closed or not.
+bool hasCodeFence(String text) => text.contains('```');
+
+/// True for text that spans lines but has no fence: likely pasted code.
+bool looksLikeUnfencedCode(String text) => text.trim().contains('\n') && !hasCodeFence(text);
+
+/// Puts [text] in a code block, unchanged. [cursor] moves along with it (negative means the end).
+({String text, int cursor}) wrapAsCode(String text, int cursor) {
+  const open = '```\n';
+  return (text: '$open$text\n```', cursor: open.length + (cursor < 0 ? text.length : cursor));
+}
+
 // ---------- inline ----------
 
 enum InlineKind { plain, code, bold, strike, link }

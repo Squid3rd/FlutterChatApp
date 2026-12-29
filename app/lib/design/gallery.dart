@@ -155,6 +155,7 @@ class _DesignGalleryState extends State<DesignGallery> {
                 const DevButton(label: 'disabled', onPressed: null),
                 DevButton(kind: DevButtonKind.ghost, label: 'ghost', onPressed: () {}),
                 DevButton(kind: DevButtonKind.danger, label: 'danger', onPressed: () {}),
+                RetryButton(onRetry: () => Future.delayed(const Duration(seconds: 1))),
               ],
             ),
           ),
@@ -202,6 +203,32 @@ class _DesignGalleryState extends State<DesignGallery> {
               children: [
                 DevRow(onTap: () {}, child: const Text('DevRow — hover me')),
                 const LabeledRule('2026-12-25 · วันนี้'),
+              ],
+            ),
+          ),
+          section(
+            'hint bar',
+            HintBar(
+              hint: Hint(
+                id: 'demo',
+                text: 'กดค้างที่ข้อความ เพื่อ react คัดลอก แก้ไข หรือลบ',
+                onGotIt: () {},
+                onHideTips: () {},
+              ),
+            ),
+          ),
+          section(
+            'load errors',
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                LoadErrorBar(message: 'โหลดไม่สำเร็จ แต่ข้อมูลเดิมยังอยู่', onRetry: () async {}),
+                const SizedBox(height: Space.md),
+                TerminalNote(
+                  command: 'ls ~/chats',
+                  error: 'โหลดไม่สำเร็จ และยังไม่มีข้อมูล',
+                  action: RetryButton(kind: DevButtonKind.primary, onRetry: () async {}),
+                ),
               ],
             ),
           ),

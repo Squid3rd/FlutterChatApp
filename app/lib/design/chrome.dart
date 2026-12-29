@@ -187,9 +187,12 @@ class DevRow extends StatelessWidget {
 
 /// Empty / error state written like terminal output, with an optional action.
 class TerminalNote extends StatelessWidget {
-  const TerminalNote({super.key, required this.command, required this.lines, this.action});
+  const TerminalNote({super.key, required this.command, this.lines = const [], this.error, this.action});
   final String command;
   final List<String> lines;
+
+  /// What went wrong and what to do, shown as `error: …`.
+  final String? error;
   final Widget? action;
 
   @override
@@ -215,6 +218,11 @@ class TerminalNote extends StatelessWidget {
           ),
         ),
         const SizedBox(height: Space.sm),
+        if (error != null)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 2),
+            child: _ErrorText(error!, size: TypeScale.body),
+          ),
         for (final l in lines)
           Padding(
             padding: const EdgeInsets.only(bottom: 2),
@@ -229,6 +237,40 @@ class TerminalNote extends StatelessWidget {
       ],
     );
   }
+}
+
+class _ErrorText extends StatelessWidget {
+  const _ErrorText(this.message, {required this.size});
+  final String message;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    liveRegion: true,
+    child: Text(
+      'error: $message',
+      style: TextStyle(fontSize: size, color: context.dev.danger, height: 1.5),
+    ),
+  );
+}
+
+/// One-line error with `retry`, shown above data that is still on screen. Use [TerminalNote] when there is none.
+class LoadErrorBar extends StatelessWidget {
+  const LoadErrorBar({super.key, required this.message, required this.onRetry});
+  final String message;
+  final Future<void> Function() onRetry;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.fromLTRB(Space.lg, Space.xs, Space.sm, Space.xs),
+    child: Row(
+      children: [
+        Expanded(child: _ErrorText(message, size: TypeScale.small)),
+        const SizedBox(width: Space.sm),
+        RetryButton(onRetry: onRetry),
+      ],
+    ),
+  );
 }
 
 /// Confirmation dialog framed as a [DevWindow]. Resolves to true only when the user confirms.

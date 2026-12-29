@@ -49,6 +49,9 @@ class _FakeApi extends ApiClient {
   final hooks = <Webhook>[];
 
   @override
+  Future<void> markRead(String conversationId) async {}
+
+  @override
   Future<List<Webhook>> webhooks(String conversationId) async => [...hooks];
 
   @override

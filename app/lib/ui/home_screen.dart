@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
@@ -9,10 +7,16 @@ import '../design/design.dart';
 import '../models.dart';
 import '../services/api_client.dart';
 import '../state/chat_store.dart';
+import '../state/user_search.dart';
+import 'chat/composer.dart' show hasHardwareKeyboard;
 import 'chat_screen.dart';
 import 'format.dart';
 import 'group_screens.dart';
+import 'help_screen.dart';
+import 'people_search_note.dart';
 import 'profile_screen.dart';
+
+const _loadFailed = 'โหลดรายการแชทไม่สำเร็จ ข้อมูลของคุณยังอยู่ ตรวจอินเทอร์เน็ตแล้วลองใหม่';
 
 /// `Mild Chanya` → `mild_chanya`, for prompt-style handles.
 String handleOf(String name) => name.trim().toLowerCase().replaceAll(RegExp(r'\s+'), '_');
@@ -55,23 +59,26 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  Future<void> _newChat() async {
+  Future<void> _newChat([String query = '']) async {
     final pick = await showModalBottomSheet<Object>(
       context: context,
       isScrollControlled: true,
-      builder: (_) => const _CommandPalette(),
+      builder: (_) => _CommandPalette(initialQuery: query),
     );
     if (!mounted) return;
     switch (pick) {
       case final User user:
         await _chatWith(user);
       case _PaletteAction.createGroup:
-        final id = await Navigator.of(context)
-            .push<String>(MaterialPageRoute(builder: (_) => const CreateGroupScreen()));
-        if (id != null && mounted) _openChat(id);
+        await _createGroup();
       case _PaletteAction.join:
         await _join();
     }
+  }
+
+  Future<void> _createGroup() async {
+    final id = await Navigator.of(context).push<String>(MaterialPageRoute(builder: (_) => const CreateGroupScreen()));
+    if (id != null && mounted) _openChat(id);
   }
 
   Future<void> _join([String? invite]) async {
@@ -80,12 +87,17 @@ class _HomeScreenState extends State<HomeScreen> {
     if (id != null && mounted) _openChat(id);
   }
 
+  void _help() => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const HelpScreen()));
+
   void _profile() => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const ProfileScreen()));
 
   @override
   Widget build(BuildContext context) {
     final c = context.dev;
     final store = context.watch<ChatStore>();
+    final noChats = store.conversations.isEmpty;
+    // An empty list only means "0 chats" once a load succeeded.
+    final countKnown = !noChats || !(store.conversationsFailed || store.loadingConversations);
     final q = _query.toLowerCase();
     final convs = store.conversations.where((conv) {
       if (q.isEmpty) return true;
@@ -117,7 +129,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       leading: BrailleSpinner(color: c.string, size: 11),
                     ),
               StatusItem('ws://$host'),
-              StatusItem('${store.conversations.length} chats'),
+              if (countKnown) StatusItem('${store.conversations.length} chats'),
               StatusItem('${online.length} online'),
               const StatusItem('Ctrl+K new chat'),
             ],
@@ -135,7 +147,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     physics: const AlwaysScrollableScrollPhysics(parent: BouncingScrollPhysics()),
                     slivers: [
                       SliverToBoxAdapter(
-                        child: _Header(me: store.me, onNewChat: _newChat, onProfile: _profile),
+                        child: _Header(me: store.me, onNewChat: _newChat, onHelp: _help, onProfile: _profile),
                       ),
                       SliverToBoxAdapter(
                         child: Padding(
@@ -162,10 +174,32 @@ class _HomeScreenState extends State<HomeScreen> {
                       SliverToBoxAdapter(
                         child: Padding(
                           padding: const EdgeInsets.fromLTRB(Space.lg, Space.xl, Space.lg, Space.xs),
-                          child: CommentLabel('conversations', trailing: '(${convs.length})'),
+                          child: CommentLabel('conversations', trailing: countKnown ? '(${convs.length})' : null),
                         ),
                       ),
-                      if (store.loadingConversations)
+                      if (store.conversationsFailed && !noChats)
+                        SliverToBoxAdapter(
+                          child: LoadErrorBar(message: _loadFailed, onRetry: store.refreshConversations),
+                        ),
+                      if (noChats && store.conversationsFailed)
+                        SliverFillRemaining(
+                          hasScrollBody: false,
+                          child: Padding(
+                            padding: const EdgeInsets.all(Space.xl),
+                            child: Align(
+                              alignment: const Alignment(-1, -0.4),
+                              child: TerminalNote(
+                                command: 'ls ~/chats',
+                                error: _loadFailed,
+                                action: RetryButton(
+                                  kind: DevButtonKind.primary,
+                                  onRetry: () => Future.wait([store.refreshConversations(), store.refreshUsers()]),
+                                ),
+                              ),
+                            ),
+                          ),
+                        )
+                      else if (noChats && store.loadingConversations)
                         SliverFillRemaining(
                           hasScrollBody: false,
                           child: Center(
@@ -180,11 +214,23 @@ class _HomeScreenState extends State<HomeScreen> {
                             child: Align(
                               alignment: const Alignment(-1, -0.4),
                               child: q.isNotEmpty
-                                  ? TerminalNote(command: 'grep "$_query" ~/chats', lines: const ['ไม่พบผลลัพธ์'])
+                                  ? TerminalNote(
+                                      command: 'grep "$_query" ~/chats',
+                                      lines: const ['ไม่พบแชท'],
+                                      action: DevButton(
+                                        kind: DevButtonKind.ghost,
+                                        label: 'search people',
+                                        onPressed: () => _newChat(_query.trim()),
+                                      ),
+                                    )
                                   : TerminalNote(
                                       command: 'ls ~/chats',
-                                      lines: const ['total 0', 'ยังไม่มีแชท ลองเริ่มคุยกับใครสักคน'],
-                                      action: DevButton(label: 'new chat', trailing: 'Ctrl K', onPressed: _newChat),
+                                      lines: const ['total 0', 'ยังไม่มีแชท เริ่มได้ 3 ทาง'],
+                                      action: _FirstChatActions(
+                                        onNewChat: _newChat,
+                                        onJoin: _join,
+                                        onNewGroup: _createGroup,
+                                      ),
                                     ),
                             ),
                           ),
@@ -226,10 +272,51 @@ class _Dot extends StatelessWidget {
   );
 }
 
+/// The three ways into a first conversation. The main one spans the screen on phones.
+class _FirstChatActions extends StatelessWidget {
+  const _FirstChatActions({required this.onNewChat, required this.onJoin, required this.onNewGroup});
+  final VoidCallback onNewChat;
+  final VoidCallback onJoin;
+  final VoidCallback onNewGroup;
+
+  @override
+  Widget build(BuildContext context) {
+    // Not a LayoutBuilder: SliverFillRemaining measures intrinsic sizes, which LayoutBuilder can't give.
+    final narrow = MediaQuery.sizeOf(context).width < 600;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Wrap(
+          spacing: Space.sm,
+          runSpacing: Space.sm,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            DevButton(
+              label: 'new chat',
+              trailing: hasHardwareKeyboard ? 'Ctrl+K' : null,
+              expand: narrow,
+              onPressed: onNewChat,
+            ),
+            DevButton(kind: DevButtonKind.ghost, label: 'join with invite', onPressed: onJoin),
+            DevButton(kind: DevButtonKind.ghost, label: 'new group', onPressed: onNewGroup),
+          ],
+        ),
+        const SizedBox(height: Space.md),
+        Text(
+          'ค้นหาเพื่อนด้วยชื่อหรืออีเมล หรือวางลิงก์เชิญที่ได้รับ',
+          style: TextStyle(fontSize: TypeScale.small, color: context.dev.muted, height: 1.5),
+        ),
+      ],
+    );
+  }
+}
+
 class _Header extends StatelessWidget {
-  const _Header({required this.me, required this.onNewChat, required this.onProfile});
+  const _Header({required this.me, required this.onNewChat, required this.onHelp, required this.onProfile});
   final User me;
   final VoidCallback onNewChat;
+  final VoidCallback onHelp;
   final VoidCallback onProfile;
 
   @override
@@ -276,9 +363,12 @@ class _Header extends StatelessWidget {
                   ],
                 ),
                 const SizedBox(height: Space.xs),
-                const Text(
-                  'chats',
-                  style: TextStyle(fontSize: TypeScale.display, fontWeight: FontWeight.w800, letterSpacing: -0.5),
+                const FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    'chats',
+                    style: TextStyle(fontSize: TypeScale.display, fontWeight: FontWeight.w800, letterSpacing: -0.5),
+                  ),
                 ),
               ],
             ),
@@ -286,6 +376,11 @@ class _Header extends StatelessWidget {
           Tooltip(
             message: 'แชทใหม่ (Ctrl+K)',
             child: DevButton(kind: DevButtonKind.ghost, label: '+ new', onPressed: onNewChat),
+          ),
+          Tooltip(
+            message: 'วิธีใช้',
+            excludeFromSemantics: true,
+            child: DevButton(kind: DevButtonKind.ghost, label: '?', semanticLabel: 'วิธีใช้', onPressed: onHelp),
           ),
           const SizedBox(width: Space.sm),
           Tooltip(
@@ -486,56 +581,39 @@ enum _PaletteAction { createGroup, join }
 /// Ctrl+K command palette for starting a chat. Arrow keys move, Enter opens.
 /// Pops a [User] to chat with, or a [_PaletteAction].
 class _CommandPalette extends StatefulWidget {
-  const _CommandPalette();
+  const _CommandPalette({this.initialQuery = ''});
+  final String initialQuery;
 
   @override
   State<_CommandPalette> createState() => _CommandPaletteState();
 }
 
 class _CommandPaletteState extends State<_CommandPalette> {
-  final _q = TextEditingController();
-  Timer? _debounce;
-  List<User>? _results;
-  String? _error;
+  late final _search = UserSearch(context.read<ChatStore>(), initial: widget.initialQuery);
   int _sel = 0;
 
   @override
   void initState() {
     super.initState();
-    _run('');
+    _search.addListener(() => setState(() => _sel = 0));
   }
 
   @override
   void dispose() {
-    _debounce?.cancel();
-    _q.dispose();
+    _search.dispose();
     super.dispose();
   }
 
-  Future<void> _run(String q) async {
-    try {
-      final r = await context.read<ChatStore>().searchUsers(q);
-      if (mounted && q == _q.text.trim()) {
-        setState(() {
-          _results = r;
-          _error = null;
-          _sel = 0;
-        });
-      }
-    } on ApiException catch (e) {
-      if (mounted) setState(() => _error = e.message);
-    }
-  }
-
+  /// Does nothing until the results match what's typed, so a fast Enter can't open the wrong chat.
   void _pick() {
-    final r = _results;
+    final r = _search.results;
     if (r != null && r.isNotEmpty) Navigator.pop(context, r[_sel.clamp(0, r.length - 1)]);
   }
 
   @override
   Widget build(BuildContext context) {
     final c = context.dev;
-    final results = _results;
+    final results = _search.results;
     return Padding(
       padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
       child: SizedBox(
@@ -547,7 +625,12 @@ class _CommandPaletteState extends State<_CommandPalette> {
               padding: const EdgeInsets.fromLTRB(Space.lg, Space.lg, Space.lg, Space.md),
               child: Row(
                 children: [
-                  const Expanded(child: CommentLabel('new chat', trailing: '↑↓ เลือก · ⏎ เปิด · esc ปิด')),
+                  Expanded(
+                    child: CommentLabel(
+                      'new chat',
+                      trailing: hasHardwareKeyboard ? '↑↓ เลือก · ⏎ เปิด · esc ปิด' : null,
+                    ),
+                  ),
                   IconButton(
                     tooltip: 'ปิด',
                     onPressed: () => Navigator.pop(context),
@@ -567,23 +650,20 @@ class _CommandPaletteState extends State<_CommandPalette> {
                   actions: {
                     _NextIntent: CallbackAction<_NextIntent>(
                       onInvoke: (i) {
-                        final n = _results?.length ?? 0;
+                        final n = _search.results?.length ?? 0;
                         if (n > 0) setState(() => _sel = (_sel + i.delta) % n);
                         return null;
                       },
                     ),
                   },
                   child: DevField(
-                    controller: _q,
+                    controller: _search.input,
                     prompt: '>',
                     hint: 'ชื่อ (2 ตัวขึ้นไป) หรืออีเมลเต็ม',
                     autofocus: true,
                     textInputAction: TextInputAction.go,
+                    keepFocusOnSubmit: true,
                     onSubmitted: (_) => _pick(),
-                    onChanged: (v) {
-                      _debounce?.cancel();
-                      _debounce = Timer(const Duration(milliseconds: 250), () => _run(v.trim()));
-                    },
                   ),
                 ),
               ),
@@ -607,20 +687,10 @@ class _CommandPaletteState extends State<_CommandPalette> {
             ),
             const SizedBox(height: Space.sm),
             Expanded(
-              child: _error != null
-                  ? Padding(
+              child: results == null || results.isEmpty
+                  ? SingleChildScrollView(
                       padding: const EdgeInsets.all(Space.lg),
-                      child: Text('error: $_error', style: TextStyle(color: c.danger)),
-                    )
-                  : results == null
-                  ? Center(child: BrailleSpinner(color: c.accent))
-                  : results.isEmpty
-                  ? const Padding(
-                      padding: EdgeInsets.all(Space.lg),
-                      child: TerminalNote(
-                        command: 'who',
-                        lines: ['ไม่พบผู้ใช้', 'ค้นด้วยชื่ออย่างน้อย 2 ตัวอักษร หรืออีเมลเต็ม'],
-                      ),
+                      child: PeopleSearchNote(search: _search),
                     )
                   : ListView.builder(
                       padding: const EdgeInsets.fromLTRB(Space.sm, 0, Space.sm, Space.xl),

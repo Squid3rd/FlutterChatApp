@@ -7,8 +7,8 @@ import '../../design/design.dart';
 import '../../models.dart';
 import '../../chat/markup.dart';
 
+/// On the web this is the platform the browser runs on, so phones don't count.
 bool get hasHardwareKeyboard =>
-    kIsWeb ||
     defaultTargetPlatform == TargetPlatform.windows ||
     defaultTargetPlatform == TargetPlatform.macOS ||
     defaultTargetPlatform == TargetPlatform.linux;
@@ -23,7 +23,9 @@ class Composer extends StatefulWidget {
     required this.onSubmit,
     required this.onTyping,
     this.editing,
+    this.savingEdit = false,
     this.onCancelEdit,
+    this.onEscape,
   });
 
   final TextEditingController controller;
@@ -34,7 +36,11 @@ class Composer extends StatefulWidget {
 
   /// The message being edited, if any.
   final Message? editing;
+  final bool savingEdit;
   final VoidCallback? onCancelEdit;
+
+  /// Called for an Esc the composer has no use for. Returns whether it was used.
+  final bool Function()? onEscape;
 
   @override
   State<Composer> createState() => _ComposerState();
@@ -96,6 +102,7 @@ class _ComposerState extends State<Composer> {
       widget.onCancelEdit?.call();
       return KeyEventResult.handled;
     }
+    if (key == LogicalKeyboardKey.escape && (widget.onEscape?.call() ?? false)) return KeyEventResult.handled;
     if ((key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter) &&
         !HardwareKeyboard.instance.isShiftPressed) {
       _submit();
@@ -222,7 +229,12 @@ class _ComposerState extends State<Composer> {
                         ),
                       ),
                       const SizedBox(width: Space.sm),
-                      _SendKey(enabled: hasText, editing: widget.editing != null, onSend: _submit),
+                      _SendKey(
+                        enabled: hasText && !widget.savingEdit,
+                        editing: widget.editing != null,
+                        saving: widget.savingEdit,
+                        onSend: _submit,
+                      ),
                     ],
                   ),
                   if (hasHardwareKeyboard)
@@ -374,9 +386,10 @@ class _EditBanner extends StatelessWidget {
 
 /// A key cap that depresses when pressed and lights up when there's something to send.
 class _SendKey extends StatelessWidget {
-  const _SendKey({required this.enabled, required this.editing, required this.onSend});
+  const _SendKey({required this.enabled, required this.editing, required this.saving, required this.onSend});
   final bool enabled;
   final bool editing;
+  final bool saving;
   final VoidCallback onSend;
 
   @override
@@ -407,15 +420,17 @@ class _SendKey extends StatelessWidget {
         child: AnimatedSwitcher(
           duration: dur,
           transitionBuilder: (child, a) => ScaleTransition(scale: a, child: child),
-          child: Text(
-            editing ? '✓' : '⏎',
-            key: ValueKey((enabled, editing)),
-            style: TextStyle(
-              fontSize: TypeScale.title,
-              fontWeight: FontWeight.w700,
-              color: enabled ? c.onAccent : c.comment,
-            ),
-          ),
+          child: saving
+              ? BrailleSpinner(color: c.string)
+              : Text(
+                  editing ? '✓' : '⏎',
+                  key: ValueKey((enabled, editing)),
+                  style: TextStyle(
+                    fontSize: TypeScale.title,
+                    fontWeight: FontWeight.w700,
+                    color: enabled ? c.onAccent : c.comment,
+                  ),
+                ),
         ),
       ),
     );
