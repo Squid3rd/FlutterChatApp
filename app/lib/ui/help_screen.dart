@@ -21,7 +21,7 @@ class _HelpScreenState extends State<HelpScreen> {
   static const _formatting = ['```dart\nprint("hello");\n```', '`code`', '**หนา**', '~~ขีดฆ่า~~'];
 
   static const _shortcuts = [
-    ('Ctrl+K', 'แชทใหม่ (ที่หน้าแรก)'),
+    ('Ctrl+K', 'หน้าแรก: แชทใหม่ · ในแชท: คำสั่ง สลับแชท และจัดการข้อความล่าสุด'),
     ('Enter', 'ส่งข้อความ'),
     ('Shift+Enter', 'ขึ้นบรรทัดใหม่'),
     ('Ctrl+S', 'บันทึกโปรไฟล์'),

@@ -7,6 +7,28 @@ import 'package:material_ui/material_ui.dart';
 import '../../chat/markup.dart';
 import '../../design/design.dart';
 
+/// Parsed markup by message text. A message's text changes only when it is edited, so the text is the exact key
+/// (an id + editedAt key would also be stale-free, but would miss identical texts). Parsing runs in `build`, and the
+/// chat log rebuilds often, so without this every visible message was re-parsed on each store change.
+final _parsedByText = _Lru<String, List<(Block, List<InlinePart>?)>>(256);
+
+/// Highlighted code by `(lang, code)`, for the same reason.
+final _highlighted = _Lru<(String, String), List<Token>>(64);
+
+List<(Block, List<InlinePart>?)> _parse(String text) => _parsedByText.putIfAbsent(
+  text,
+  () => [
+    for (final b in parseBlocks(text))
+      (
+        b,
+        switch (b) {
+          TextBlock(:final text) => parseInline(text),
+          CodeBlock() => null,
+        },
+      ),
+  ],
+);
+
 /// Renders a message with markup: ```code blocks```, `inline code`, **bold**, ~~strike~~ and links.
 /// Plain messages that just arrived get the typewriter effect.
 class RichMessage extends StatefulWidget {
@@ -55,19 +77,18 @@ class _RichMessageState extends State<RichMessage> {
     }
     _disposeRecognizers();
     final c = context.dev;
-    final blocks = parseBlocks(widget.text);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        for (final b in blocks)
-          switch (b) {
+        for (final (block, inline) in _parse(widget.text))
+          switch (block) {
             CodeBlock(:final lang, :final code) => CodeBlockView(lang: lang, code: code),
-            TextBlock(:final text) => Text.rich(
+            TextBlock() => Text.rich(
               TextSpan(
                 style: widget.style,
                 children: [
-                  for (final p in parseInline(text))
+                  for (final p in inline!)
                     switch (p.kind) {
                       InlineKind.plain => TextSpan(text: p.text),
                       InlineKind.code => TextSpan(
@@ -211,7 +232,7 @@ class _CodeBlockViewState extends State<CodeBlockView> {
                   TextSpan(
                     style: style,
                     children: [
-                      for (final t in highlight(code, widget.lang))
+                      for (final t in _highlighted.putIfAbsent((widget.lang, code), () => highlight(code, widget.lang)))
                         TextSpan(
                           text: t.text,
                           style: TextStyle(
@@ -228,5 +249,20 @@ class _CodeBlockViewState extends State<CodeBlockView> {
         ],
       ),
     );
+  }
+}
+
+/// A small least-recently-used cache, so memory stays bounded however long the chat.
+class _Lru<K, V extends Object> {
+  _Lru(this.capacity);
+  final int capacity;
+  final _entries = <K, V>{}; // insertion order = least recently used first
+
+  V putIfAbsent(K key, V Function() compute) {
+    final hit = _entries.remove(key);
+    final value = hit ?? compute();
+    _entries[key] = value;
+    if (_entries.length > capacity) _entries.remove(_entries.keys.first);
+    return value;
   }
 }

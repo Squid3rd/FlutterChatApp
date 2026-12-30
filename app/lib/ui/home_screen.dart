@@ -9,6 +9,7 @@ import '../services/api_client.dart';
 import '../state/chat_store.dart';
 import '../state/user_search.dart';
 import 'chat/composer.dart' show hasHardwareKeyboard;
+import 'chat/connection_notice.dart';
 import 'chat_screen.dart';
 import 'format.dart';
 import 'group_screens.dart';
@@ -177,6 +178,7 @@ class _HomeScreenState extends State<HomeScreen> {
                           child: CommentLabel('conversations', trailing: countKnown ? '(${convs.length})' : null),
                         ),
                       ),
+                      const SliverToBoxAdapter(child: SocketRefusalNotice()),
                       if (store.conversationsFailed && !noChats)
                         SliverToBoxAdapter(
                           child: LoadErrorBar(message: _loadFailed, onRetry: store.refreshConversations),

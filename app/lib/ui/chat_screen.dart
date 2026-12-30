@@ -9,8 +9,11 @@ import '../design/design.dart';
 import '../models.dart';
 import '../services/api_client.dart';
 import '../state/chat_store.dart';
+import '../state/theme_controller.dart';
 import '../state/tips.dart';
+import 'chat/command_palette.dart';
 import 'chat/composer.dart';
+import 'chat/connection_notice.dart';
 import 'chat/message_extras.dart';
 import 'chat/rich_message.dart';
 import 'format.dart';
@@ -59,6 +62,9 @@ class _ChatScreenState extends State<ChatScreen> {
   /// Scrolled up away from the newest message; drives the "↓ new" button.
   bool _away = false;
   int _seenPeerCount = 0;
+
+  /// The log rows, with the store [ChatStore.revision] and unread anchor they were built from.
+  ({int revision, String? anchor, _LogRows rows})? _rowsCache;
 
   String get _cid => widget.conversationId;
 
@@ -148,10 +154,27 @@ class _ChatScreenState extends State<ChatScreen> {
         );
         _focus.requestFocus();
       case SystemLine(:final text):
-        _store.addSystemLine(_cid, text);
         _text.clear();
-        _toBottom();
+        _showSystemLine(text);
+      case CycleTheme():
+        _text.clear();
+        _cycleTheme();
     }
+  }
+
+  void _showSystemLine(String text) {
+    _store.addSystemLine(_cid, text);
+    _toBottom();
+  }
+
+  Future<void> _cycleTheme() async {
+    final theme = context.read<ThemeController?>();
+    if (theme == null) {
+      _showSystemLine('theme: เปลี่ยนชุดสีไม่ได้ในหน้านี้');
+      return;
+    }
+    await theme.cycle();
+    if (mounted) _showSystemLine('theme → ${theme.palette.label}');
   }
 
   void _send(String text) {
@@ -324,10 +347,95 @@ class _ChatScreenState extends State<ChatScreen> {
     builder: (_) => EditHistoryDialog(message: m),
   );
 
+  _LogRows _rowsFor(List<Message> msgs, int revision, DateTime? peerLastRead) {
+    final cached = _rowsCache;
+    if (cached != null && cached.revision == revision && cached.anchor == _unreadAnchorId) return cached.rows;
+    final rows = _LogRows.build(msgs, meId: _store.me.id, peerLastRead: peerLastRead, unreadAnchorId: _unreadAnchorId);
+    _rowsCache = (revision: revision, anchor: _unreadAnchorId, rows: rows);
+    return rows;
+  }
+
+  void _insertInComposer(String text) {
+    _text.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
+    _focus.requestFocus();
+  }
+
+  Future<void> _switchTo(String conversationId) async {
+    if (!await _confirmDiscardEdit() || !mounted) return;
+    Navigator.of(context)
+        .pushReplacement(MaterialPageRoute<void>(builder: (_) => ChatScreen(conversationId: conversationId)));
+  }
+
+  Future<void> _openPalette() => showCommandPalette(context, title: 'command palette', entries: _paletteEntries());
+
+  List<PaletteEntry> _paletteEntries() {
+    final msgs = _store.messages(_cid) ?? const <Message>[];
+    bool actionable(Message m) => !m.isSystem && !m.deleted && m.status == MessageStatus.sent;
+    final last = msgs.where(actionable).lastOrNull;
+    final lastOwn = msgs.where((m) => actionable(m) && m.senderId == _store.me.id).lastOrNull;
+    // Null where no ThemeController is provided, e.g. in widget tests of this screen alone.
+    final theme = context.read<ThemeController?>();
+
+    return [
+      for (final cmd in slashCommands)
+        PaletteEntry(
+          label: '/${cmd.name}${cmd.takesArgs ? ' ${cmd.args}' : ''}',
+          detail: cmd.description,
+          kind: 'command',
+          onSelect: () => _insertInComposer('/${cmd.name} '),
+        ),
+      if (lastOwn != null)
+        PaletteEntry(
+          label: 'edit last message',
+          detail: previewText(lastOwn.text),
+          kind: 'message',
+          onSelect: () => _actionsFor(lastOwn).onEdit?.call(),
+        ),
+      if (last != null) ...[
+        PaletteEntry(
+          label: 'copy last message',
+          detail: previewText(last.text),
+          kind: 'message',
+          onSelect: () => _actionsFor(last).onCopy(),
+        ),
+        for (final emoji in allowedReactions)
+          PaletteEntry(
+            label: 'react $emoji',
+            detail: 'ใส่ $emoji ที่ข้อความล่าสุด',
+            kind: 'message',
+            onSelect: () => _actionsFor(last).onReact(emoji),
+          ),
+      ],
+      if (theme != null)
+        PaletteEntry(
+          label: 'cycle theme',
+          detail: 'เปลี่ยนเป็นชุดสีถัดไป ตอนนี้คือ ${theme.palette.label}',
+          kind: 'theme',
+          onSelect: _cycleTheme,
+        ),
+      for (final conv in _store.conversations)
+        if (conv.id != _cid)
+          PaletteEntry(
+            label: conv.isGroup ? '#${handleOf(conv.name)}' : '@${handleOf(_store.titleOf(conv))}',
+            detail: conv.isGroup ? 'เปิดกลุ่ม ${conv.name}' : 'เปิดแชทกับ ${_store.titleOf(conv)}',
+            kind: 'chat',
+            onSelect: () => _switchTo(conv.id),
+          ),
+    ];
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.dev;
-    final store = context.watch<ChatStore>();
+    // Typing and presence don't change the log: the header status and the typing line follow those themselves.
+    final revision = context.select<ChatStore, int>((s) => s.revision);
+    final typingInEmptyChat = context.select<ChatStore, bool>(
+      (s) => (s.messages(_cid)?.isEmpty ?? false) && s.isTyping(_cid),
+    );
+    final store = _store;
     final conv = store.conversation(_cid);
     final peer = conv == null || conv.isGroup ? null : store.user(conv.peerId);
     if (conv == null || (!conv.isGroup && peer == null)) {
@@ -346,10 +454,10 @@ class _ChatScreenState extends State<ChatScreen> {
       );
     }
     final msgs = store.messages(_cid);
-    final typing = store.typingUser(_cid);
     final title = store.titleOf(conv);
+    final rows = msgs == null ? null : _rowsFor(msgs, revision, conv.peerLastRead);
 
-    final peerCount = msgs?.where((m) => m.senderId != store.me.id && !m.isSystem).length ?? 0;
+    final peerCount = rows?.peerCount ?? 0;
     if (!_away) _seenPeerCount = peerCount;
     final newBelow = peerCount - _seenPeerCount;
     final failed = store.messagesFailed(_cid);
@@ -366,14 +474,13 @@ class _ChatScreenState extends State<ChatScreen> {
                   ? Center(
                       child: BrailleSpinner(color: c.accent, size: TypeScale.title),
                     )
-                  : msgs.isEmpty && typing == null
+                  : msgs.isEmpty && !typingInEmptyChat
                   ? _EmptyChat(conversation: conv, title: title, peer: peer, onQuick: _send)
                   : _MessageLog(
                       controller: _scroll,
-                      messages: msgs,
+                      conversationId: _cid,
+                      rows: rows!.items,
                       me: store.me,
-                      peerLastRead: conv.peerLastRead,
-                      typing: typing,
                       animateExcept: _initialIds ?? {for (final m in msgs) m.id},
                       unreadAnchorId: _unreadAnchorId,
                       unreadCount: _unreadAtOpen,
@@ -396,53 +503,61 @@ class _ChatScreenState extends State<ChatScreen> {
       ],
     );
 
-    return Scaffold(
-      body: SafeArea(
-        child: Column(
-          children: [
-            _ChatHeader(conversation: conv, title: title, peer: peer, typing: typing),
-            if (failed && msgs != null && msgs.isNotEmpty)
-              Center(
-                heightFactor: 1,
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 860),
-                  child: LoadErrorBar(message: _loadFailed, onRetry: () => store.loadMessages(_cid)),
-                ),
-              ),
-            Expanded(
-              child: LayoutBuilder(
-                builder: (context, box) {
-                  _roomForTip = box.maxHeight >= _minLogHeightForTip;
-                  return Column(
-                    children: [
-                      Expanded(child: log),
-                      if (_roomForTip)
-                        ConstrainedBox(
-                          constraints: BoxConstraints(maxHeight: box.maxHeight),
-                          child: SingleChildScrollView(
-                            child: ListenableBuilder(
-                              listenable: Listenable.merge([_text, store.tips]),
-                              builder: (context, _) => HintBar(hint: _currentHint()),
+    return CallbackShortcuts(
+      bindings: {for (final key in paletteActivators) key: _openPalette},
+      // Something in the chat must hold focus for the shortcut to arrive; the composer takes it once tapped.
+      child: Focus(
+        autofocus: true,
+        child: Scaffold(
+          body: SafeArea(
+            child: Column(
+              children: [
+                _ChatHeader(conversation: conv, title: title, peer: peer),
+                const SocketRefusalNotice(),
+                if (failed && msgs != null && msgs.isNotEmpty)
+                  Center(
+                    heightFactor: 1,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 860),
+                      child: LoadErrorBar(message: _loadFailed, onRetry: () => store.loadMessages(_cid)),
+                    ),
+                  ),
+                Expanded(
+                  child: LayoutBuilder(
+                    builder: (context, box) {
+                      _roomForTip = box.maxHeight >= _minLogHeightForTip;
+                      return Column(
+                        children: [
+                          Expanded(child: log),
+                          if (_roomForTip)
+                            ConstrainedBox(
+                              constraints: BoxConstraints(maxHeight: box.maxHeight),
+                              child: SingleChildScrollView(
+                                child: ListenableBuilder(
+                                  listenable: Listenable.merge([_text, store.tips]),
+                                  builder: (context, _) => HintBar(hint: _currentHint()),
+                                ),
+                              ),
                             ),
-                          ),
-                        ),
-                    ],
-                  );
-                },
-              ),
+                        ],
+                      );
+                    },
+                  ),
+                ),
+                Composer(
+                  controller: _text,
+                  focus: _focus,
+                  peerHandle: handleOf(title),
+                  onSubmit: _submit,
+                  onTyping: () => store.typing(_cid),
+                  editing: _editing,
+                  savingEdit: _savingEdit,
+                  onCancelEdit: _cancelEdit,
+                  onEscape: _dismissHint,
+                ),
+              ],
             ),
-            Composer(
-              controller: _text,
-              focus: _focus,
-              peerHandle: handleOf(title),
-              onSubmit: _submit,
-              onTyping: () => store.typing(_cid),
-              editing: _editing,
-              savingEdit: _savingEdit,
-              onCancelEdit: _cancelEdit,
-              onEscape: _dismissHint,
-            ),
-          ],
+          ),
         ),
       ),
     );
@@ -520,48 +635,18 @@ class _JumpButton extends StatelessWidget {
 }
 
 class _ChatHeader extends StatelessWidget {
-  const _ChatHeader({required this.conversation, required this.title, required this.peer, required this.typing});
+  const _ChatHeader({required this.conversation, required this.title, required this.peer});
   final Conversation conversation;
   final String title;
 
   /// Null for groups.
   final User? peer;
-  final User? typing;
 
   @override
   Widget build(BuildContext context) {
     final c = context.dev;
     final conv = conversation;
     final peer = this.peer;
-    final typing = this.typing;
-    final Widget status;
-    if (typing != null) {
-      status = Row(
-        key: const ValueKey('typing'),
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          BrailleSpinner(color: c.accent, size: TypeScale.caption),
-          const SizedBox(width: 6),
-          Text(
-            conv.isGroup ? '${handleOf(typing.name)} typing…' : 'typing…',
-            style: TextStyle(fontSize: TypeScale.caption, color: c.accent),
-          ),
-        ],
-      );
-    } else if (peer == null) {
-      status = Text(
-        '${conv.memberIds.length} members',
-        key: const ValueKey('members'),
-        style: TextStyle(fontSize: TypeScale.caption, color: c.comment),
-      );
-    } else {
-      status = Text(
-        peer.online ? '● online' : lastSeen(peer.lastSeen),
-        key: ValueKey(peer.online),
-        style: TextStyle(fontSize: TypeScale.caption, color: peer.online ? c.accent : c.comment),
-      );
-    }
-
     return Container(
       height: 60,
       decoration: BoxDecoration(
@@ -600,7 +685,7 @@ class _ChatHeader extends StatelessWidget {
                 Row(
                   children: [
                     Flexible(
-                      child: AnimatedSwitcher(duration: Motion.of(context, Motion.fast), child: status),
+                      child: _HeaderStatus(conversation: conv, peer: peer),
                     ),
                     if (peer != null && peer.bio.isNotEmpty)
                       Flexible(
@@ -644,6 +729,54 @@ class _ChatHeader extends StatelessWidget {
   }
 }
 
+/// "typing…", online / last seen, or the member count. Rebuilds on typing and presence without the rest of the chat.
+class _HeaderStatus extends StatelessWidget {
+  const _HeaderStatus({required this.conversation, required this.peer});
+  final Conversation conversation;
+
+  /// Null for groups.
+  final User? peer;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.dev;
+    final conv = conversation;
+    final peer = this.peer;
+    final typing = context.select<ChatStore, User?>((s) => s.typingUser(conv.id));
+    // The User object is updated in place, so select its fields rather than the object.
+    context.select<ChatStore, (bool, DateTime)?>((_) => peer == null ? null : (peer.online, peer.lastSeen));
+    final Widget status;
+    if (typing != null) {
+      status = Row(
+        key: const ValueKey('typing'),
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          BrailleSpinner(color: c.accent, size: TypeScale.caption),
+          const SizedBox(width: 6),
+          Text(
+            conv.isGroup ? '${handleOf(typing.name)} typing…' : 'typing…',
+            style: TextStyle(fontSize: TypeScale.caption, color: c.accent),
+          ),
+        ],
+      );
+    } else if (peer == null) {
+      status = Text(
+        '${conv.memberIds.length} members',
+        key: const ValueKey('members'),
+        style: TextStyle(fontSize: TypeScale.caption, color: c.comment),
+      );
+    } else {
+      status = Text(
+        peer.online ? '● online' : lastSeen(peer.lastSeen),
+        key: ValueKey(peer.online),
+        style: TextStyle(fontSize: TypeScale.caption, color: peer.online ? c.accent : c.comment),
+      );
+    }
+
+    return AnimatedSwitcher(duration: Motion.of(context, Motion.fast), child: status);
+  }
+}
+
 /// One row in the reversed list.
 sealed class _Item {}
 
@@ -660,48 +793,17 @@ class _DayItem extends _Item {
 
 class _UnreadItem extends _Item {}
 
-class _TypingItem extends _Item {
-  _TypingItem(this.user);
-  final User user;
-}
+/// The log rows (newest first) and the number of peer messages, worked out in one pass over the history.
+/// Both are O(history), so the screen keeps them until the store content changes.
+class _LogRows {
+  _LogRows(this.items, this.peerCount);
 
-/// The conversation rendered as a log: a coloured gutter per sender, handle + time on the first line.
-class _MessageLog extends StatelessWidget {
-  const _MessageLog({
-    required this.controller,
-    required this.messages,
-    required this.me,
-    required this.peerLastRead,
-    required this.typing,
-    required this.animateExcept,
-    required this.unreadAnchorId,
-    required this.unreadCount,
-    required this.loadingOlder,
-    required this.onRetry,
-    required this.actionsFor,
-    required this.onOpenActions,
-    required this.onReact,
-    required this.onHistory,
-    required this.nameOf,
-  });
-
-  final ScrollController controller;
-  final List<Message> messages;
-  final User me;
-  final DateTime? peerLastRead;
-  final User? typing;
-  final Set<String> animateExcept;
-  final String? unreadAnchorId;
-  final int unreadCount;
-  final bool loadingOlder;
-  final ValueChanged<Message> onRetry;
-  final MessageActions Function(Message) actionsFor;
-  final VoidCallback onOpenActions;
-  final void Function(Message, String) onReact;
-  final ValueChanged<Message> onHistory;
-  final String Function(String) nameOf;
-
-  List<_Item> _buildItems() {
+  factory _LogRows.build(
+    List<Message> messages, {
+    required String meId,
+    required DateTime? peerLastRead,
+    required String? unreadAnchorId,
+  }) {
     bool joined(Message a, Message b) =>
         !a.isSystem &&
         !b.isSystem &&
@@ -713,7 +815,7 @@ class _MessageLog extends StatelessWidget {
     String? seenId;
     if (peerLastRead != null) {
       for (final m in messages.reversed) {
-        if (m.senderId == me.id && m.status == MessageStatus.sent && !peerLastRead!.isBefore(m.createdAt)) {
+        if (m.senderId == meId && m.status == MessageStatus.sent && !peerLastRead.isBefore(m.createdAt)) {
           seenId = m.id;
           break;
         }
@@ -721,8 +823,10 @@ class _MessageLog extends StatelessWidget {
     }
 
     final items = <_Item>[];
+    var peerCount = 0;
     for (var i = 0; i < messages.length; i++) {
       final m = messages[i];
+      if (m.senderId != meId && !m.isSystem) peerCount++;
       final prev = i > 0 ? messages[i - 1] : null;
       final next = i < messages.length - 1 ? messages[i + 1] : null;
       if (prev == null || !sameDay(prev.createdAt, m.createdAt)) items.add(_DayItem(m.createdAt));
@@ -737,48 +841,70 @@ class _MessageLog extends StatelessWidget {
         ),
       );
     }
-    if (typing case final user?) items.add(_TypingItem(user));
-    return items.reversed.toList();
+    return _LogRows(items.reversed.toList(), peerCount);
   }
+
+  final List<_Item> items;
+  final int peerCount;
+}
+
+/// The conversation rendered as a log: a coloured gutter per sender, handle + time on the first line.
+class _MessageLog extends StatelessWidget {
+  const _MessageLog({
+    required this.controller,
+    required this.conversationId,
+    required this.rows,
+    required this.me,
+    required this.animateExcept,
+    required this.unreadAnchorId,
+    required this.unreadCount,
+    required this.loadingOlder,
+    required this.onRetry,
+    required this.actionsFor,
+    required this.onOpenActions,
+    required this.onReact,
+    required this.onHistory,
+    required this.nameOf,
+  });
+
+  final ScrollController controller;
+  final String conversationId;
+
+  /// Newest first. The typing line goes below them.
+  final List<_Item> rows;
+  final User me;
+  final Set<String> animateExcept;
+  final String? unreadAnchorId;
+  final int unreadCount;
+  final bool loadingOlder;
+  final ValueChanged<Message> onRetry;
+  final MessageActions Function(Message) actionsFor;
+  final VoidCallback onOpenActions;
+  final void Function(Message, String) onReact;
+  final ValueChanged<Message> onHistory;
+  final String Function(String) nameOf;
 
   @override
   Widget build(BuildContext context) {
     final c = context.dev;
-    final items = _buildItems();
-
+    // Row 0 is the typing line, which follows typing events on its own.
     return ListView.builder(
       controller: controller,
       reverse: true,
       keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       padding: const EdgeInsets.fromLTRB(Space.md, Space.md, Space.md, Space.lg),
-      itemCount: items.length + (loadingOlder ? 1 : 0),
+      itemCount: rows.length + 1 + (loadingOlder ? 1 : 0),
       itemBuilder: (context, i) {
-        if (i == items.length) {
+        if (i == 0) return _TypingLine(conversationId: conversationId);
+        if (i > rows.length) {
           return Padding(
             padding: const EdgeInsets.all(Space.lg),
             child: Center(child: BrailleSpinner(color: c.comment)),
           );
         }
-        return switch (items[i]) {
+        return switch (rows[i - 1]) {
           _DayItem(:final day) => LabeledRule(dayLabel(day)),
           _UnreadItem() => _UnreadDivider(count: unreadCount),
-          _TypingItem(:final user) => _NewLine(
-            key: const ValueKey('typing'),
-            color: context.handleColor(user.id),
-            child: _Line(
-              color: context.handleColor(user.id),
-              header: _Header(handle: handleOf(user.name), color: context.handleColor(user.id)),
-              child: Row(
-                children: [
-                  Text(
-                    'is typing ',
-                    style: TextStyle(fontSize: TypeScale.body, color: c.muted),
-                  ),
-                  BrailleSpinner(color: context.handleColor(user.id)),
-                ],
-              ),
-            ),
-          ),
           final _MsgItem it => _buildMessage(context, it),
         };
       },
@@ -853,6 +979,37 @@ class _MessageLog extends StatelessWidget {
     );
     if (interactive && hasHardwareKeyboard) line = HoverActions(actions: actions, child: line);
     return animate ? _NewLine(key: key, color: color, child: line) : KeyedSubtree(key: key, child: line);
+  }
+}
+
+/// `<handle> is typing` at the bottom of the log, or nothing.
+class _TypingLine extends StatelessWidget {
+  const _TypingLine({required this.conversationId});
+  final String conversationId;
+
+  @override
+  Widget build(BuildContext context) {
+    final user = context.select<ChatStore, User?>((s) => s.typingUser(conversationId));
+    if (user == null) return const SizedBox.shrink();
+    final c = context.dev;
+    final color = context.handleColor(user.id);
+    return _NewLine(
+      key: const ValueKey('typing'),
+      color: color,
+      child: _Line(
+        color: color,
+        header: _Header(handle: handleOf(user.name), color: color),
+        child: Row(
+          children: [
+            Text(
+              'is typing ',
+              style: TextStyle(fontSize: TypeScale.body, color: c.muted),
+            ),
+            BrailleSpinner(color: color),
+          ],
+        ),
+      ),
+    );
   }
 }
 

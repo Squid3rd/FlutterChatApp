@@ -84,6 +84,12 @@ void main() {
       expect(r.text.substring(0, r.cursor), '```dart\n');
     });
 
+    test('/theme asks for the next palette and sends nothing', () {
+      expect(run('/theme'), isA<CycleTheme>());
+      expect(run('/THEME'), isA<CycleTheme>());
+      expect(suggestCommands('/th').map((c) => c.name), ['theme']);
+    });
+
     test('local-only results and pass-through', () {
       expect(run('/help'), isA<SystemLine>());
       expect(run('/me'), isA<SystemLine>());

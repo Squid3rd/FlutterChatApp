@@ -108,8 +108,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
   }
 
   Future<void> _changePassword() async {
-    if (_next.text.length < 6) {
-      setState(() => _pwError = 'รหัสใหม่ต้องมีอย่างน้อย 6 ตัวอักษร');
+    final problem = passwordProblem(_next.text, label: 'รหัสใหม่');
+    if (problem != null) {
+      setState(() => _pwError = problem);
       return;
     }
     setState(() {
@@ -139,9 +140,24 @@ class _ProfileScreenState extends State<ProfileScreen> {
       confirm: 'logout',
     );
     if (!ok || !mounted) return;
+    context.read<Session>().logout(); // closes this screen too: see Session.onSigningOut
+  }
+
+  Future<void> _logoutAll() async {
+    final ok = await showDevConfirm(
+      context,
+      title: 'logout all devices',
+      message: 'ออกจากระบบทุกเครื่อง รวมถึงเครื่องนี้? ทุกแท็บและทุกอุปกรณ์ต้องเข้าสู่ระบบใหม่ ใช้เมื่อสงสัยว่ามีคนอื่นเข้าบัญชีคุณ',
+      confirm: 'logout all',
+    );
+    if (!ok || !mounted) return;
     final session = context.read<Session>();
-    Navigator.of(context).popUntil((r) => r.isFirst);
-    session.logout();
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await session.logoutAll(); // closes this screen too: see Session.onSigningOut
+    } on ApiException catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('error: ออกจากระบบทุกเครื่องไม่สำเร็จ ${e.message}')));
+    }
   }
 
   @override
@@ -402,7 +418,18 @@ class _ProfileScreenState extends State<ProfileScreen> {
                           const SizedBox(height: Space.sm),
                           Align(
                             alignment: Alignment.centerLeft,
-                            child: DevButton(kind: DevButtonKind.danger, label: 'logout', onPressed: _logout),
+                            child: Wrap(
+                              spacing: Space.sm,
+                              runSpacing: Space.sm,
+                              children: [
+                                DevButton(kind: DevButtonKind.danger, label: 'logout', onPressed: _logout),
+                                DevButton(
+                                  kind: DevButtonKind.ghost,
+                                  label: 'logout all devices',
+                                  onPressed: _logoutAll,
+                                ),
+                              ],
+                            ),
                           ),
                           if (kDebugMode) ...[
                             const SizedBox(height: Space.xl),

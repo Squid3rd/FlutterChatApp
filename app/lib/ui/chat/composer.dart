@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../chat/commands.dart';
 import '../../design/design.dart';
+import 'command_palette.dart' show paletteShortcutLabel;
 import '../../models.dart';
 import '../../chat/markup.dart';
 
@@ -256,7 +257,9 @@ class _ComposerState extends State<Composer> {
                             const Kbd('/'),
                             _hint(context, 'commands  '),
                             const Kbd('```'),
-                            _hint(context, 'code'),
+                            _hint(context, 'code  '),
+                            Kbd(paletteShortcutLabel),
+                            _hint(context, 'palette'),
                           ],
                         ],
                       ),

@@ -12,6 +12,7 @@ import 'state/theme_controller.dart';
 import 'design/design.dart';
 import 'ui/auth_screen.dart';
 import 'ui/home_screen.dart';
+import 'ui/pushed_routes.dart';
 import 'ui/start_screen.dart';
 
 Future<void> main() async {
@@ -34,8 +35,29 @@ Future<void> main() async {
   );
 }
 
-class AuroraApp extends StatelessWidget {
+class AuroraApp extends StatefulWidget {
   const AuroraApp({super.key});
+
+  @override
+  State<AuroraApp> createState() => _AuroraAppState();
+}
+
+class _AuroraAppState extends State<AuroraApp> {
+  final _routes = PushedRoutes();
+  late final Session _session = context.read<Session>();
+
+  @override
+  void initState() {
+    super.initState();
+    // A sign-out can come at any time (401, revoked socket, logout-all), from any screen.
+    _session.onSigningOut = _routes.clear;
+  }
+
+  @override
+  void dispose() {
+    if (_session.onSigningOut == _routes.clear) _session.onSigningOut = null;
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -49,6 +71,7 @@ class AuroraApp extends StatelessWidget {
       themeMode: theme.mode,
       themeAnimationDuration: Motion.of(context, Motion.base),
       themeAnimationCurve: Motion.enter,
+      navigatorObservers: [_routes],
       // ChatStore lives above the Navigator so every route (chat screens, sheets) can reach it.
       builder: (context, child) {
         final session = context.watch<Session>();

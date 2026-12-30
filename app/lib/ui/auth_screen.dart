@@ -19,7 +19,9 @@ class _AuthScreenState extends State<AuthScreen> {
   bool _register = false;
   bool _obscure = true;
   bool _loading = false;
-  String? _error;
+
+  /// Starts with why the last session ended, if the server ended it.
+  late String? _error = context.read<Session?>()?.takeNotice();
 
   @override
   void dispose() {
@@ -38,7 +40,12 @@ class _AuthScreenState extends State<AuthScreen> {
     String? err;
     if (_register && name.isEmpty) err = 'ต้องใส่ --name';
     if (!email.contains('@')) err ??= 'อีเมลไม่ถูกต้อง';
-    if (password.length < 6) err ??= 'รหัสผ่านต้องมีอย่างน้อย 6 ตัวอักษร';
+    // Login checks only that something was typed: accounts made under the old 6-character rule must still get in.
+    if (_register) {
+      err ??= passwordProblem(password);
+    } else if (password.isEmpty) {
+      err ??= 'ต้องใส่รหัสผ่าน';
+    }
     if (err != null) {
       setState(() => _error = err);
       return;

@@ -28,8 +28,12 @@ const _serverErrors = {
   'invalid email': 'รูปแบบอีเมลไม่ถูกต้อง ตรวจแล้วลองใหม่',
   'name must be 1-40 characters': 'ชื่อต้องมี 1-40 ตัวอักษร',
   'bio must be at most 140 characters': 'bio ยาวได้ไม่เกิน 140 ตัวอักษร',
-  'password must be at least 6 characters': 'รหัสผ่านต้องมีอย่างน้อย 6 ตัวอักษร',
-  'new password must be at least 6 characters': 'รหัสใหม่ต้องมีอย่างน้อย 6 ตัวอักษร',
+  'password must be at least 8 characters': 'รหัสผ่านต้องมีอย่างน้อย 8 ตัวอักษร',
+  'new password must be at least 8 characters': 'รหัสใหม่ต้องมีอย่างน้อย 8 ตัวอักษร',
+  'password must be at most 72 bytes (a Thai character counts as 3)': _passwordTooLong,
+  'new password must be at most 72 bytes (a Thai character counts as 3)': _passwordTooLong,
+  'too many open socket tickets, try again shortly': 'เชื่อมต่อถี่เกินไป รอสักครู่แล้วแอปจะลองใหม่เอง',
+  'too many sign-ups from this address, try again later': 'สมัครจากเครือข่ายนี้บ่อยเกินไป รอสักพักแล้วลองใหม่',
   'current password is incorrect': 'รหัสผ่านปัจจุบันไม่ถูกต้อง',
   'missing token': _sessionExpired,
   'invalid or expired token': _sessionExpired,
@@ -60,12 +64,45 @@ const _serverErrors = {
 };
 const _sessionExpired = 'การเข้าสู่ระบบหมดอายุ ออกจากระบบแล้ว login ใหม่';
 
+/// Shown on the login screen after the server revoked this session (WS close 4001).
+const sessionRevokedText = 'เซสชันถูกยกเลิก กรุณาเข้าสู่ระบบใหม่';
+const _passwordTooLong = 'รหัสผ่านยาวเกินไป (ไม่เกิน 72 ไบต์ ตัวอักษรไทยนับเป็น 3)';
+
+/// Password rule shared with the backend (`auth.ValidatePassword`): at least 8 characters, at most 72 bytes,
+/// because bcrypt ignores anything past 72 bytes.
+const minPasswordChars = 8;
+const maxPasswordBytes = 72;
+
+/// What is wrong with [password], in Thai, or null when the backend will accept it. [label] names the field.
+String? passwordProblem(String password, {String label = 'รหัสผ่าน'}) {
+  if (password.runes.length < minPasswordChars) return '$labelต้องมีอย่างน้อย $minPasswordChars ตัวอักษร';
+  if (utf8.encode(password).length > maxPasswordBytes) return _passwordTooLong;
+  return null;
+}
+
+/// The backend's "sending too fast" answer, in Thai.
+String rateLimitedText(int retryAfterSeconds) => 'ส่งเร็วเกินไป ลองใหม่ใน $retryAfterSeconds วินาที';
+
+final _sendingTooFast = RegExp(r'^sending too fast, try again in (\d+) s$');
+
+/// A backend error text in the user's language; [genericError] for anything unknown.
+String translateServerError(Object? error) {
+  if (error is! String) return genericError;
+  if (_sendingTooFast.firstMatch(error) case final m?) return rateLimitedText(int.parse(m.group(1)!));
+  return _serverErrors[error] ?? genericError;
+}
+
 class ApiException implements Exception {
-  ApiException(this.message, [this.statusCode]);
+  ApiException(this.message, [this.statusCode, this.retryAfter]);
   final String message;
 
   /// Null when the answer did not come from our backend: no connection, or a proxy's or captive portal's page.
   final int? statusCode;
+
+  /// From a 429's `Retry-After` header, when the backend sent one.
+  final Duration? retryAfter;
+
+  bool get isRateLimited => statusCode == 429;
   @override
   String toString() => message;
 }
@@ -74,7 +111,18 @@ class ApiClient {
   ApiClient([http.Client? client]) : _http = client ?? http.Client();
 
   final http.Client _http;
+
+  /// The bearer token. Replaced by [changePassword], which revokes every older token.
   String? token;
+
+  /// Called when the session is over: an authenticated call got a 401, or [endSession] was called. The argument is
+  /// the Thai reason for the login screen. [Session] signs out here.
+  void Function(String reason)? onSessionEnded;
+
+  /// Called with the new token after [changePassword], so it can be stored.
+  void Function(String token)? onTokenChanged;
+
+  void endSession(String reason) => onSessionEnded?.call(reason);
 
   Uri _uri(String path, [Map<String, String>? query]) => Uri.parse('$apiBaseUrl$path').replace(queryParameters: query);
 
@@ -83,7 +131,14 @@ class ApiClient {
     if (token != null) 'Authorization': 'Bearer $token',
   };
 
-  Future<dynamic> _send(Future<http.Response> Function() call) async {
+  /// The password change in flight. It revokes the old token before it answers, so a 401 to another call sent with
+  /// the old token in the meantime says nothing about the session.
+  Future<void>? _tokenChange;
+
+  /// Sends [call]. A 401 waits for a pending [_tokenChange] first, except on the change itself ([changesToken]),
+  /// which would otherwise wait for its own answer.
+  Future<dynamic> _send(Future<http.Response> Function() call, {bool changesToken = false}) async {
+    final sentToken = token;
     final http.Response res;
     try {
       res = await call().timeout(const Duration(seconds: 15));
@@ -99,7 +154,24 @@ class ApiClient {
     }
     if (res.statusCode >= 400) {
       final error = body is Map ? body['error'] : null;
-      throw ApiException(_serverErrors[error] ?? genericError, error is String ? res.statusCode : null);
+      // Only a 401 to an authenticated call ends the session: a wrong password at login is a 401 too, and a 500
+      // says nothing about the login.
+      if (res.statusCode == 401 && sentToken != null && error is String) {
+        final change = changesToken ? null : _tokenChange;
+        if (change != null) await change.then((_) {}, onError: (_) {});
+        if (sentToken == token) {
+          endSession(translateServerError(error));
+        } else if (token != null) {
+          // The token was replaced while this call was out: the 401 was for the old one, so try again with the new.
+          return _send(call);
+        }
+      }
+      final retrySeconds = int.tryParse(res.headers['retry-after'] ?? '');
+      throw ApiException(
+        translateServerError(error),
+        error is String ? res.statusCode : null,
+        retrySeconds == null ? null : Duration(seconds: retrySeconds),
+      );
     }
     return body;
   }
@@ -130,8 +202,28 @@ class ApiClient {
   Future<User> updateProfile({required String name, required String bio}) async =>
       User.fromJson(await _patch('/api/me', {'name': name, 'bio': bio}) as Map<String, dynamic>);
 
-  Future<void> changePassword(String current, String next) =>
-      _post('/api/me/password', {'current': current, 'next': next});
+  /// Changes the password. The server revokes every token, this one too, and answers with a fresh one, which
+  /// replaces [token] here and goes to [onTokenChanged].
+  Future<void> changePassword(String current, String next) async {
+    final body = jsonEncode({'current': current, 'next': next});
+    final answer = _send(() => _http.post(_uri('/api/me/password'), headers: _headers, body: body), changesToken: true);
+    final change = _tokenChange = answer.then((j) {
+      final fresh = j['token'] as String;
+      token = fresh;
+      onTokenChanged?.call(fresh);
+    });
+    try {
+      await change;
+    } finally {
+      if (identical(_tokenChange, change)) _tokenChange = null;
+    }
+  }
+
+  /// Revokes every token of this account, on every device, this one included.
+  Future<void> logoutAll() => _post('/api/auth/logout-all');
+
+  /// A single-use ticket for the next `/ws` connect, valid for 30 s. Never log or store it.
+  Future<String> wsTicket() async => (await _post('/api/ws/ticket'))['ticket'] as String;
 
   Future<User> me() async => User.fromJson(await _get('/api/me') as Map<String, dynamic>);
 

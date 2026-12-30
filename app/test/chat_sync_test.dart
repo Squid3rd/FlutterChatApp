@@ -1,10 +1,15 @@
 import 'dart:async';
+import 'dart:math';
 
+import 'package:aurora_chat/design/design.dart';
 import 'package:aurora_chat/models.dart';
 import 'package:aurora_chat/services/api_client.dart';
 import 'package:aurora_chat/services/socket_service.dart';
 import 'package:aurora_chat/state/chat_store.dart';
+import 'package:aurora_chat/ui/chat/connection_notice.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:provider/provider.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
 const _t = '2026-01-01T00:00:00Z';
@@ -61,8 +66,57 @@ class _Api extends ApiClient {
   @override
   Future<void> markRead(String conversationId) async => readMarks.add(conversationId);
 
+  /// Thrown by REST sends when set; otherwise they never answer.
+  Object? sendError;
+
   @override
-  Future<Message> sendMessage(String conversationId, String text, String clientId) => Completer<Message>().future;
+  Future<Message> sendMessage(String conversationId, String text, String clientId) =>
+      sendError != null ? Future.error(sendError!) : Completer<Message>().future;
+}
+
+/// A socket the server closes right after accepting it, with [closeCode] and [closeReason].
+class _ClosedByServer implements WebSocketChannel {
+  _ClosedByServer(this.closeCode, [this.closeReason]) {
+    scheduleMicrotask(_events.close);
+  }
+
+  @override
+  final int closeCode;
+
+  @override
+  final String? closeReason;
+
+  final _events = StreamController<dynamic>();
+
+  @override
+  Future<void> get ready => Future.value();
+
+  @override
+  Stream<dynamic> get stream => _events.stream;
+
+  @override
+  final WebSocketSink sink = _Sink();
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+/// Makes every reconnect wait as short as it may.
+class _LowestRandom implements Random {
+  @override
+  int nextInt(int max) => 0;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+/// Makes every reconnect wait as long as it may.
+class _HighestRandom implements Random {
+  @override
+  int nextInt(int max) => max - 1;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 class _Channel implements WebSocketChannel {
@@ -294,13 +348,65 @@ void main() {
     });
   });
 
+  group('refused sends', () {
+    Message pending() {
+      store.send('c1', 'hi');
+      return store.messages('c1')!.last;
+    }
+
+    test('a rate-limited send fails at once, says when to retry, and can be retried', () async {
+      await loaded(_page(1, 1));
+      final m = pending();
+      event({
+        'type': 'error',
+        'error': 'sending too fast, try again in 4 s',
+        'code': 'rate_limited',
+        'retryAfter': 4,
+        'clientId': m.clientId,
+      });
+      expect(m.status, MessageStatus.failed);
+      expect(store.messages('c1')!.last.text, 'error: ส่งเร็วเกินไป ลองใหม่ใน 4 วินาที');
+
+      store.retry(m);
+      expect(m.status, MessageStatus.sending);
+    });
+
+    test('other refused sends show the translated reason; errors without a clientId change nothing', () async {
+      await loaded(_page(1, 1));
+      final m = pending();
+      event({'type': 'error', 'error': 'not a member'});
+      expect(m.status, MessageStatus.sending);
+      event({'type': 'error', 'error': 'message is empty', 'clientId': m.clientId});
+      expect(m.status, MessageStatus.failed);
+      expect(store.messages('c1')!.last.text, 'error: ข้อความว่างอยู่ พิมพ์ข้อความก่อนส่ง');
+    });
+
+    test('a send to a chat we left (lookup error with clientId) fails at once with the Thai reason', () async {
+      await loaded(_page(1, 1));
+      final m = pending();
+      event({'type': 'error', 'error': 'conversation not found', 'clientId': m.clientId});
+      expect(m.status, MessageStatus.failed);
+      expect(store.messages('c1')!.last.text, 'error: ไม่พบแชทนี้ หรือคุณไม่ได้อยู่ในแชทนี้แล้ว');
+    });
+
+    test('a REST send answered 429 fails with the same explanation', () async {
+      await loaded(_page(1, 1));
+      api.sendError = ApiException(rateLimitedText(7), 429, const Duration(seconds: 7));
+      final m = pending();
+      await pumpEventQueue();
+      expect(m.status, MessageStatus.failed);
+      expect(store.messages('c1')!.last.text, 'error: ส่งเร็วเกินไป ลองใหม่ใน 7 วินาที');
+    });
+  });
+
   group('connecting', () {
     // testWidgets for its fake clock.
     testWidgets('only a connect at the first attempt cannot have missed events', (tester) async {
       final outcomes = [false, true, true];
       final missed = <bool>[];
       SocketService service() => SocketService(
-        token: 't',
+        ticket: () async => 'ticket',
+        onRevoked: () {},
         onEvent: (_) {},
         onConnected: ({required missedEvents}) => missed.add(missedEvents),
         open: (_) => _Channel(outcomes.removeAt(0) ? Future.value() : Future.error('refused')),
@@ -308,7 +414,7 @@ void main() {
       final late = service()..connect();
       await tester.pump();
       expect(missed, isEmpty);
-      await tester.pump(const Duration(seconds: 1));
+      await tester.pump(reconnectCeiling(0));
       expect(missed, [true]);
       late.dispose();
 
@@ -316,6 +422,112 @@ void main() {
       await tester.pump();
       expect(missed, [true, false]);
       prompt.dispose();
+    });
+
+    testWidgets('waits the whole jittered delay before trying again', (tester) async {
+      var opens = 0;
+      final socket = SocketService(
+        ticket: () async => 'ticket',
+        onRevoked: () {},
+        onEvent: (_) {},
+        onConnected: ({required missedEvents}) {},
+        random: _HighestRandom(),
+        open: (_) {
+          opens++;
+          return _Channel(Future.error('refused'));
+        },
+      )..connect();
+      await tester.pump();
+      expect(opens, 1);
+      await tester.pump(reconnectCeiling(0) - const Duration(milliseconds: 1));
+      expect(opens, 1);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(opens, 2);
+      await tester.pump(reconnectCeiling(1));
+      expect(opens, 3, reason: 'the second wait doubles');
+      socket.dispose();
+    });
+
+    test('a 1008 close is told apart by its reason; other closes are no refusal', () {
+      expect(refusalFor(closePolicyViolation, closeReasonTooManyConnections), SocketRefusal.tooManyConnections);
+      expect(refusalFor(closePolicyViolation, closeReasonTooManyFrames), SocketRefusal.tooManyFrames);
+      expect(refusalFor(closePolicyViolation, null), SocketRefusal.tooManyConnections);
+      expect(refusalFor(1013, closeReasonTooManyFrames), isNull);
+      expect(refusalFor(null, null), isNull);
+    });
+
+    testWidgets('too many sockets (1008) waits longer, shows a notice, and the notice goes once accepted', (
+      tester,
+    ) async {
+      final channels = <WebSocketChannel>[
+        _ClosedByServer(closePolicyViolation, closeReasonTooManyConnections),
+        _Channel(Future.value()),
+      ];
+      final socket = SocketService(
+        ticket: () async => 'ticket',
+        onRevoked: () {},
+        onEvent: (_) {},
+        onConnected: ({required missedEvents}) {},
+        random: _LowestRandom(),
+        open: (_) => channels.removeAt(0),
+      )..connect();
+      await tester.pump();
+      expect(socket.refusal.value, SocketRefusal.tooManyConnections);
+      expect(socket.connected.value, isFalse);
+
+      await tester.pump(refusedExtraDelay - const Duration(milliseconds: 1));
+      expect(channels, hasLength(1), reason: 'no hot loop: even the luckiest retry waits the extra delay');
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(channels, isEmpty);
+      expect(socket.connected.value, isTrue);
+      expect(socket.refusal.value, SocketRefusal.tooManyConnections, reason: 'the server may still close it');
+
+      await tester.pump(const Duration(seconds: 10));
+      expect(socket.refusal.value, isNull);
+      socket.dispose();
+    });
+
+    testWidgets('a frame flood (1008 too many frames) backs off as long and reports its own refusal', (tester) async {
+      final channels = <WebSocketChannel>[
+        _ClosedByServer(closePolicyViolation, closeReasonTooManyFrames),
+        _Channel(Future.value()),
+      ];
+      final socket = SocketService(
+        ticket: () async => 'ticket',
+        onRevoked: () {},
+        onEvent: (_) {},
+        onConnected: ({required missedEvents}) {},
+        random: _LowestRandom(),
+        open: (_) => channels.removeAt(0),
+      )..connect();
+      await tester.pump();
+      expect(socket.refusal.value, SocketRefusal.tooManyFrames);
+
+      await tester.pump(refusedExtraDelay - const Duration(milliseconds: 1));
+      expect(channels, hasLength(1), reason: 'backs off like the socket cap');
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(socket.connected.value, isTrue);
+      await tester.pump(const Duration(seconds: 10));
+      expect(socket.refusal.value, isNull);
+      socket.dispose();
+    });
+
+    testWidgets('a slow-client close (1013) reconnects as usual and reports missed events', (tester) async {
+      final missed = <bool>[];
+      final channels = <WebSocketChannel>[_ClosedByServer(1013), _Channel(Future.value())];
+      final socket = SocketService(
+        ticket: () async => 'ticket',
+        onRevoked: () {},
+        onEvent: (_) {},
+        onConnected: ({required missedEvents}) => missed.add(missedEvents),
+        random: _LowestRandom(),
+        open: (_) => channels.removeAt(0),
+      )..connect();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(missed, [false, true], reason: 'the second connect resyncs');
+      expect(socket.refusal.value, isNull);
+      socket.dispose();
     });
 
     test('a late first connect fetches what was sent before it', () async {
@@ -330,6 +542,31 @@ void main() {
       expect(api.requests, hasLength(2));
       store.socket.onConnected(missedEvents: true);
       expect(api.requests, hasLength(3));
+    });
+  });
+  group('refusal notice', () {
+    Future<void> showNotice(WidgetTester tester) => tester.pumpWidget(
+      ChangeNotifierProvider<ChatStore>.value(
+        value: store,
+        child: MaterialApp(
+          theme: ThemeData(brightness: Brightness.dark, extensions: const [DevColors.dark]),
+          home: const Scaffold(body: SocketRefusalNotice()),
+        ),
+      ),
+    );
+
+    testWidgets('names the cause of each refusal in Thai, and nothing without one', (tester) async {
+      await showNotice(tester);
+      expect(find.byType(Text), findsNothing);
+
+      store.socket.refusal.value = SocketRefusal.tooManyConnections;
+      await tester.pump();
+      expect(find.text('! $tooManyConnectionsText'), findsOneWidget);
+
+      store.socket.refusal.value = SocketRefusal.tooManyFrames;
+      await tester.pump();
+      expect(find.text('! $tooManyFramesText'), findsOneWidget);
+      expect(find.text('! $tooManyConnectionsText'), findsNothing);
     });
   });
 }

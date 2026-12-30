@@ -21,6 +21,7 @@ const slashCommands = [
   SlashCommand('flip', 'โยนเหรียญ'),
   SlashCommand('roll', 'ทอยลูกเต๋า เช่น /roll 20', args: '[sides]'),
   SlashCommand('lgtm', 'Looks good to me, ship it'),
+  SlashCommand('theme', 'สลับไปชุดสีถัดไป'),
 ];
 
 /// Commands whose name starts with what's typed after `/`. Empty when the input isn't a command prefix.
@@ -50,6 +51,9 @@ class SystemLine extends CommandResult {
   SystemLine(this.text);
   final String text;
 }
+
+/// Switch the app to the next colour palette (never sent).
+class CycleTheme extends CommandResult {}
 
 /// Not a command: send the input as typed.
 class NotACommand extends CommandResult {}
@@ -102,6 +106,8 @@ CommandResult runCommand(String input, {required String handle, Random? random})
       return SendText('🎲 roll d$sides → **${rng.nextInt(sides) + 1}**');
     case 'lgtm':
       return SendText('LGTM ✅ ship it 🚀');
+    case 'theme':
+      return CycleTheme();
     default:
       return SystemLine('command not found: /$name — พิมพ์ /help เพื่อดูคำสั่ง');
   }

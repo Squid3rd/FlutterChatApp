@@ -12,8 +12,9 @@ import 'tips.dart';
 class ChatStore extends ChangeNotifier {
   ChatStore({required this.api, required this.me}) {
     users[me.id] = me;
-    socket = SocketService(token: api.token!, onEvent: _onEvent, onConnected: _onConnected);
+    socket = SocketService(ticket: _ticket, onEvent: _onEvent, onConnected: _onConnected, onRevoked: _onRevoked);
     socket.connected.addListener(_onConnectionChanged);
+    socket.refusal.addListener(_notify);
   }
 
   static const _pageSize = 50;
@@ -56,8 +57,16 @@ class ChatStore extends ChangeNotifier {
   Timer? _typingSweep;
   DateTime _lastTypingSent = DateTime.fromMillisecondsSinceEpoch(0);
   bool _disposed = false;
+  int _revision = 0;
+
+  /// Goes up on every change except typing and presence. Listeners always hear every change; a screen that only
+  /// shows content can `select` this to skip the frequent typing and presence events.
+  int get revision => _revision;
 
   bool get connected => socket.connected.value;
+
+  /// Why the server last turned the socket away, if it did lately; the app keeps retrying slowly meanwhile.
+  SocketRefusal? get socketRefusal => socket.refusal.value;
 
   /// No answer yet from the first load.
   bool get loadingConversations => !_conversationsLoaded && !_conversationsFailed;
@@ -160,7 +169,42 @@ class ChatStore extends ChangeNotifier {
     _notify();
   }
 
-  Future<void> changePassword(String current, String next) => api.changePassword(current, next);
+  /// The token the current socket's ticket was issued for.
+  String? _socketToken;
+
+  /// A password change in flight. Its success revokes the old token and closes our socket with 4001, which may arrive
+  /// before the answer with the new token.
+  Future<void>? _passwordChange;
+
+  Future<String> _ticket() {
+    _socketToken = api.token;
+    return api.wsTicket();
+  }
+
+  Future<void> changePassword(String current, String next) async {
+    final change = _passwordChange = api.changePassword(current, next);
+    try {
+      await change;
+    } finally {
+      if (identical(_passwordChange, change)) _passwordChange = null;
+    }
+    socket.reconnectNow(); // with a ticket for the new token
+  }
+
+  /// The server closed our socket with 4001: the token it was opened with is revoked.
+  Future<void> _onRevoked() async {
+    final revokedToken = _socketToken;
+    final change = _passwordChange;
+    if (change != null) {
+      // Our own password change: changePassword reconnects once it has the new token.
+      await change.then((_) {}, onError: (_) {});
+      if (api.token != revokedToken) return;
+    } else if (api.token != revokedToken) {
+      socket.reconnectNow(); // the token was replaced since this socket opened
+      return;
+    }
+    api.endSession(sessionRevokedText);
+  }
 
   Future<List<User>> searchUsers(String q) async {
     final found = await api.users(query: q);
@@ -382,9 +426,13 @@ class ChatStore extends ChangeNotifier {
         .sendMessage(msg.conversationId, msg.text, msg.clientId!)
         .then(
           (saved) => _applyIncoming(saved, msg.clientId),
-          onError: (_) {
+          onError: (Object e) {
             msg.status = MessageStatus.failed;
-            _notify();
+            if (e is ApiException && e.isRateLimited) {
+              addSystemLine(msg.conversationId, 'error: ${e.message}');
+            } else {
+              _notify();
+            }
           },
         );
   }
@@ -456,9 +504,12 @@ class ChatStore extends ChangeNotifier {
         _applyIncoming(Message.fromJson(e['message'] as Map<String, dynamic>), e['clientId'] as String?);
       case 'typing':
         final cid = e['conversationId'] as String;
-        _typing[cid] = (userId: e['userId'] as String, until: DateTime.now().add(const Duration(seconds: 4)));
+        final userId = e['userId'] as String;
+        final shown = typingUser(cid)?.id;
+        _typing[cid] = (userId: userId, until: DateTime.now().add(const Duration(seconds: 4)));
         _typingSweep ??= Timer.periodic(const Duration(seconds: 1), (_) => _sweepTyping());
-        _notify();
+        // A typist sends a frame every 2 s; only a new typist changes what is shown.
+        if (shown != userId) _notifyActivity();
       case 'read':
         final c = _conversations[e['conversationId']];
         if (c == null) return;
@@ -477,7 +528,7 @@ class ChatStore extends ChangeNotifier {
         }
         u.online = e['online'] as bool;
         u.lastSeen = DateTime.parse(e['lastSeen'] as String).toLocal();
-        _notify();
+        _notifyActivity();
       case 'message.updated':
         _applyUpdate(Message.fromJson(e['message'] as Map<String, dynamic>));
       case 'conversation.updated':
@@ -488,8 +539,32 @@ class ChatStore extends ChangeNotifier {
         _upsert(User.fromJson(e['user'] as Map<String, dynamic>));
         _notify();
       case 'error':
-        debugPrint('server error: ${e['error']}');
+        _onServerError(e);
     }
+  }
+
+  /// A frame we sent was refused. Only this socket hears it; a refused `message.send` carries its `clientId`.
+  void _onServerError(Map<String, dynamic> e) {
+    debugPrint('server error: ${e['error']}');
+    final clientId = e['clientId'];
+    if (clientId is! String) return;
+    final msg = _pendingMessage(clientId);
+    if (msg == null) return;
+    msg.status = MessageStatus.failed;
+    final retryAfter = e['retryAfter'];
+    final text = e['code'] == 'rate_limited' && retryAfter is num
+        ? rateLimitedText(retryAfter.ceil())
+        : translateServerError(e['error']);
+    addSystemLine(msg.conversationId, 'error: $text');
+  }
+
+  Message? _pendingMessage(String clientId) {
+    for (final list in _messages.values) {
+      for (final m in list) {
+        if (m.clientId == clientId && m.status == MessageStatus.sending) return m;
+      }
+    }
+    return null;
   }
 
   void _applyIncoming(Message m, String? clientId) {
@@ -540,7 +615,7 @@ class ChatStore extends ChangeNotifier {
     final now = DateTime.now();
     final before = _typing.length;
     _typing.removeWhere((_, t) => t.until.isBefore(now));
-    if (_typing.length != before) _notify();
+    if (_typing.length != before) _notifyActivity();
     if (_typing.isEmpty) {
       _typingSweep?.cancel();
       _typingSweep = null;
@@ -573,6 +648,12 @@ class ChatStore extends ChangeNotifier {
   }
 
   void _notify() {
+    _revision++;
+    _notifyActivity();
+  }
+
+  /// For typing and presence: tells listeners without counting it as a [revision].
+  void _notifyActivity() {
     if (!_disposed) notifyListeners();
   }
 
@@ -582,6 +663,7 @@ class ChatStore extends ChangeNotifier {
     _typingSweep?.cancel();
     tips.dispose();
     socket.connected.removeListener(_onConnectionChanged);
+    socket.refusal.removeListener(_notify);
     socket.dispose();
     super.dispose();
   }
