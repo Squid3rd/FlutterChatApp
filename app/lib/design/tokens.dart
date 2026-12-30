@@ -41,6 +41,7 @@ class DevColors extends ThemeExtension<DevColors> {
   /// Colours a user's handle/identicon can take. Picked deterministically per user id.
   List<Color> get handles => [keyword, func, number, string];
 
+  /// The `devchat` palette. Other palettes live in `palettes.dart`.
   static const dark = DevColors(
     bg: Color(0xFF0C0F14),
     panel: Color(0xFF12161D),
@@ -65,14 +66,14 @@ class DevColors extends ThemeExtension<DevColors> {
     line: Color(0xFFDDD9CE),
     text: Color(0xFF1E232B),
     muted: Color(0xFF555D69),
-    comment: Color(0xFF5F6671),
-    accent: Color(0xFF0F8A4A),
+    comment: Color(0xFF5B6270),
+    accent: Color(0xFF0A7440),
     onAccent: Color(0xFFFFFFFF),
-    keyword: Color(0xFF1F63C6),
+    keyword: Color(0xFF1F5FBF),
     func: Color(0xFF7A3FD1),
-    number: Color(0xFFB4570A),
-    string: Color(0xFF8A6A00),
-    danger: Color(0xFFC7362E),
+    number: Color(0xFF9A4806),
+    string: Color(0xFF735800),
+    danger: Color(0xFFB12D26),
   );
 
   @override
@@ -141,8 +142,14 @@ abstract final class Motion {
   static const pop = Curves.easeOutBack;
 
   /// Returns [d], or zero when the platform requests reduced motion.
-  static Duration of(BuildContext context, Duration d) =>
-      MediaQuery.maybeDisableAnimationsOf(context) ?? false ? Duration.zero : d;
+  /// Above `MaterialApp` there is no MediaQuery yet, so the platform setting is read directly.
+  static Duration of(BuildContext context, Duration d) {
+    final reduce =
+        MediaQuery.maybeDisableAnimationsOf(context) ??
+        View.maybeOf(context)?.platformDispatcher.accessibilityFeatures.disableAnimations ??
+        false;
+    return reduce ? Duration.zero : d;
+  }
 }
 
 extension DevContext on BuildContext {

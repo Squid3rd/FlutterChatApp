@@ -8,6 +8,7 @@ import 'package:provider/provider.dart';
 import 'services/api_client.dart';
 import 'state/chat_store.dart';
 import 'state/session.dart';
+import 'state/theme_controller.dart';
 import 'design/design.dart';
 import 'ui/auth_screen.dart';
 import 'ui/home_screen.dart';
@@ -17,9 +18,20 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await initializeDateFormatting('th');
 
+  final theme = ThemeController();
+  await theme.load(); // before the first frame, so the saved theme is the first one drawn
+
   final session = Session(ApiClient());
   unawaited(session.restore()); // StartScreen shows until this settles
-  runApp(ChangeNotifierProvider.value(value: session, child: const AuroraApp()));
+  runApp(
+    MultiProvider(
+      providers: [
+        ChangeNotifierProvider.value(value: session),
+        ChangeNotifierProvider.value(value: theme),
+      ],
+      child: const AuroraApp(),
+    ),
+  );
 }
 
 class AuroraApp extends StatelessWidget {
@@ -27,13 +39,16 @@ class AuroraApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // ThemeController sits above MaterialApp (and so above the Navigator): every route can switch the theme.
+    final theme = context.watch<ThemeController>();
     return MaterialApp(
       title: 'Aurora Chat',
       debugShowCheckedModeBanner: false,
-      theme: buildDevTheme(Brightness.light),
-      darkTheme: buildDevTheme(Brightness.dark),
-      // devchat is dark-first. Switch to ThemeMode.system to follow the OS (light tokens exist).
-      themeMode: ThemeMode.dark,
+      theme: buildDevTheme(Brightness.light, palette: theme.palette),
+      darkTheme: buildDevTheme(Brightness.dark, palette: theme.palette),
+      themeMode: theme.mode,
+      themeAnimationDuration: Motion.of(context, Motion.base),
+      themeAnimationCurve: Motion.enter,
       // ChatStore lives above the Navigator so every route (chat screens, sheets) can reach it.
       builder: (context, child) {
         final session = context.watch<Session>();

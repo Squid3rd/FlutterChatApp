@@ -109,6 +109,31 @@ class _DesignGalleryState extends State<DesignGallery> {
             ),
           ),
           section(
+            'palettes  (PaletteSwatch · dark / light)',
+            Wrap(
+              spacing: Space.lg,
+              runSpacing: Space.md,
+              children: [
+                for (final palette in DevPalette.values)
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          PaletteSwatch(colors: palette.dark),
+                          const SizedBox(width: Space.xs),
+                          PaletteSwatch(colors: palette.light),
+                        ],
+                      ),
+                      const SizedBox(height: Space.xs),
+                      Text(palette.label, style: const TextStyle(fontSize: TypeScale.small)),
+                    ],
+                  ),
+              ],
+            ),
+          ),
+          section(
             'type scale',
             Column(
               crossAxisAlignment: CrossAxisAlignment.start,

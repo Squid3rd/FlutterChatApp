@@ -74,7 +74,7 @@ void main() {
   // Renders every component in debug mode, so layout/decoration assertions fail here, not on a device.
   for (final b in Brightness.values) {
     testWidgets('design gallery renders without errors ($b)', (tester) async {
-      tester.view.physicalSize = const Size(1200, 4000);
+      tester.view.physicalSize = const Size(1200, 5000);
       addTearDown(tester.view.reset);
       await tester.pumpWidget(
         MaterialApp(

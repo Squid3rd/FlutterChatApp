@@ -6,6 +6,7 @@ import 'package:aurora_chat/main.dart';
 import 'package:aurora_chat/services/api_client.dart';
 import 'package:aurora_chat/state/chat_store.dart';
 import 'package:aurora_chat/state/session.dart';
+import 'package:aurora_chat/state/theme_controller.dart';
 import 'package:aurora_chat/ui/auth_screen.dart';
 import 'package:aurora_chat/ui/home_screen.dart';
 import 'package:aurora_chat/ui/start_screen.dart';
@@ -75,7 +76,15 @@ void main() {
     tester.platformDispatcher.textScaleFactorTestValue = 0.6;
     addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
     unawaited(backend.session.restore());
-    await tester.pumpWidget(ChangeNotifierProvider.value(value: backend.session, child: const AuroraApp()));
+    await tester.pumpWidget(
+      MultiProvider(
+        providers: [
+          ChangeNotifierProvider.value(value: backend.session),
+          ChangeNotifierProvider(create: (_) => ThemeController()),
+        ],
+        child: const AuroraApp(),
+      ),
+    );
     await _settle(tester);
   }
 

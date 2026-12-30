@@ -43,8 +43,26 @@ debug builds only). **When you add a component, add it to the gallery too.**
 | `keyword` `func` `number` `string` | User handle colours (and syntax-like highlights) |
 | `danger` | Errors and destructive actions — always paired with text (`✗`, `error:`) |
 
-Dark is the default (`ThemeMode.dark` in `main.dart`). Light tokens exist and must be kept in sync: if you add a
-role, add it to both `DevColors.dark` and `DevColors.light` and to `lerp`.
+### Palettes and theme mode (`palettes.dart`, `state/theme_controller.dart`)
+
+People pick a **mode** (`system` · `light` · `dark`) and a **palette** (`devchat` · `dracula` · `solarized` ·
+`matrix`) in Profile → `// appearance`. The choice is applied live (the theme cross-fades over `Motion.base`, zero
+with reduced motion) and saved in `shared_preferences` (`theme_mode_v1`, `theme_palette_v1`). `main.dart` awaits
+`ThemeController.load()` before `runApp`, so the first frame already has the saved theme. The default is dark
+`devchat`.
+
+- A palette is one `DevPalette` enum value holding **two full `DevColors` sets**, `dark` and `light`. `devchat` uses
+  `DevColors.dark` / `DevColors.light`; the others are private constants in `palettes.dart`.
+- Values are our own, only inspired by the editor themes they are named after. Keep each palette's character in
+  `accent` and the four handle colours; keep roles meaning the same thing in every palette (`danger` is always red-ish).
+- **Contrast is a test, not a guideline**: every text role (`text muted comment accent keyword func number string
+  danger`) must be ≥ 4.5:1 on `bg`, `panel` and `panelHi`, and `onAccent` ≥ 4.5:1 on `accent`. `test/theme_test.dart`
+  checks every palette × brightness and also renders the main screens in each one.
+- Adding a role: add it to `DevColors`, its `lerp`, and **every** set (devchat + each palette, dark and light).
+- Adding a palette: add the enum value with a lowercase `label` and a one-line Thai `description`; the picker, the
+  gallery and the tests pick it up automatically.
+- Code never asks which palette is active: read `context.dev`. To switch, call `ThemeController` (`setMode`,
+  `setPalette`, or `cycle()` for a "cycle theme" action); it is provided above the Navigator.
 
 ### Spacing — `Space.*`
 `xs 4 · sm 8 · md 12 · lg 16 · xl 24 · xxl 32 · xxxl 48`. No other spacing values.
@@ -82,6 +100,7 @@ Hierarchy comes from size + weight (600–800) + colour role. No all-caps.
 | `DevTag`, `Kbd` | primitives | Counts/flags; keyboard hints. |
 | `BrailleSpinner`, `BlinkCursor`, `Typewriter` | primitives | Loading, idle prompt, reveal-on-arrival. |
 | `DotGrid` | primitives | Static background for empty canvases (auth). |
+| `PaletteSwatch` | palette_swatch | Tiny terminal drawn from a `DevColors` set; previews a palette without applying it (theme picker, gallery). |
 | `showDevConfirm` | chrome | Confirmation dialog in a `DevWindow`; use for destructive actions and state the consequence. |
 
 ### Chat building blocks (`lib/ui/chat/`)
@@ -129,5 +148,5 @@ These are chat-specific, so they live next to the chat screen rather than in `li
 - [ ] Works with keyboard only; shortcut hints shown with `Kbd` where relevant.
 - [ ] Looks right at 360px wide and capped (`ConstrainedBox`) on desktop.
 - [ ] Durations go through `Motion.of(context, …)`.
-- [ ] Checked in dark **and** light.
+- [ ] Checked in dark **and** light, and in at least one non-default palette (`matrix` is the harshest).
 - [ ] New component added to `DesignGallery`.

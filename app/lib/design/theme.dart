@@ -1,13 +1,14 @@
 import 'package:google_fonts/google_fonts.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'palettes.dart';
 import 'tokens.dart';
 
-/// Builds the app theme from the devchat tokens.
+/// Builds the app theme from the tokens of [palette] for [brightness].
 ///
 /// One family: JetBrains Mono for Latin/code, with IBM Plex Sans Thai as the fallback for Thai glyphs.
-ThemeData buildDevTheme(Brightness brightness) {
-  final c = brightness == Brightness.dark ? DevColors.dark : DevColors.light;
+ThemeData buildDevTheme(Brightness brightness, {DevPalette palette = DevPalette.devchat}) {
+  final c = palette.colors(brightness);
   final base = ThemeData(
     useMaterial3: true,
     brightness: brightness,

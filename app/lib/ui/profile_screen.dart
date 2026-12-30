@@ -8,7 +8,9 @@ import '../design/gallery.dart';
 import '../services/api_client.dart';
 import '../state/chat_store.dart';
 import '../state/session.dart';
+import '../state/theme_controller.dart';
 import 'help_screen.dart';
+import 'theme_picker.dart';
 import 'home_screen.dart' show handleOf;
 
 /// Edit your profile as if it were a config file.
@@ -35,6 +37,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
   bool _changingPw = false;
   String? _pwError;
   bool _pwDone = false;
+
+  /// main.dart always provides it; a screen pumped on its own (tests) may not.
+  late final bool _hasThemeController = Provider.of<ThemeController?>(context, listen: false) != null;
 
   bool get _dirty => _name.text.trim() != _store.me.name || _bio.text.trim() != _store.me.bio;
 
@@ -373,6 +378,12 @@ class _ProfileScreenState extends State<ProfileScreen> {
                               ],
                             ),
                           ),
+                          if (_hasThemeController) ...[
+                            const SizedBox(height: Space.xxl),
+                            const CommentLabel('appearance'),
+                            const SizedBox(height: Space.sm),
+                            const ThemePicker(),
+                          ],
                           const SizedBox(height: Space.xxl),
                           const CommentLabel('help'),
                           const SizedBox(height: Space.sm),
