@@ -20,6 +20,14 @@ var ErrGroupFull = errors.New("group is full")
 // newInviteCode returns an unguessable code: anyone holding it can join and read the group.
 func newInviteCode() string { return rand.Text() }
 
+// inviteUsable matches the group whose invite is code, unless that invite has expired.
+func inviteUsable(code string, now time.Time) bson.M {
+	return bson.M{"inviteCode": code, "$or": bson.A{
+		bson.M{"inviteExpiresAt": bson.M{"$exists": false}},
+		bson.M{"inviteExpiresAt": bson.M{"$gt": now}},
+	}}
+}
+
 func after() *options.FindOneAndUpdateOptionsBuilder {
 	return options.FindOneAndUpdate().SetReturnDocument(options.After)
 }
@@ -47,13 +55,15 @@ func (s *Store) CreateGroup(ctx context.Context, owner bson.ObjectID, name strin
 	return c, err
 }
 
-// GroupByInvite finds the group for an invite code. A group everyone left can't be revived.
+// GroupByInvite finds the group for a usable invite code. A group everyone left can't be revived.
 func (s *Store) GroupByInvite(ctx context.Context, code string) (*Conversation, error) {
 	if code == "" {
 		return nil, ErrNotFound
 	}
 	var c Conversation
-	err := s.convs.FindOne(ctx, bson.M{"inviteCode": code, "participants.0": bson.M{"$exists": true}}).Decode(&c)
+	filter := inviteUsable(code, time.Now().UTC())
+	filter["participants.0"] = bson.M{"$exists": true}
+	err := s.convs.FindOne(ctx, filter).Decode(&c)
 	if errors.Is(err, mongo.ErrNoDocuments) {
 		return nil, ErrNotFound
 	}
@@ -66,21 +76,20 @@ func (s *Store) JoinGroup(ctx context.Context, code string, uid bson.ObjectID) (
 		return nil, false, ErrNotFound
 	}
 	// Membership, capacity and the code are checked in the same atomic update as the join.
+	now := time.Now().UTC()
+	filter := inviteUsable(code, now)
+	filter["participants"] = bson.M{"$ne": uid}
+	filter["$and"] = bson.A{
+		bson.M{"participants.0": bson.M{"$exists": true}},
+		bson.M{fmt.Sprintf("participants.%d", MaxGroupMembers-1): bson.M{"$exists": false}},
+	}
 	var out Conversation
-	err = s.convs.FindOneAndUpdate(ctx,
-		bson.M{
-			"inviteCode":   code,
-			"participants": bson.M{"$ne": uid},
-			"$and": bson.A{
-				bson.M{"participants.0": bson.M{"$exists": true}},
-				bson.M{fmt.Sprintf("participants.%d", MaxGroupMembers-1): bson.M{"$exists": false}},
-			},
-		},
+	err = s.convs.FindOneAndUpdate(ctx, filter,
 		bson.M{
 			"$push": bson.M{"participants": uid},
 			"$pull": bson.M{"former": uid},
 			// Existing history is readable but doesn't count as unread.
-			"$set": bson.M{"lastRead." + uid.Hex(): time.Now().UTC()},
+			"$set": bson.M{"lastRead." + uid.Hex(): now},
 		}, after()).Decode(&out)
 	if err == nil {
 		return &out, true, nil
@@ -99,17 +108,17 @@ func (s *Store) JoinGroup(ctx context.Context, code string, uid bson.ObjectID) (
 }
 
 // RemoveMember takes target out of a group. actor is either target (leaving) or the owner (kicking).
-// When the owner leaves, the longest-standing member takes over.
+// When the owner leaves, the longest-standing member takes over. The invite code always rotates: whoever
+// is out still knows the old one, and joining grants the whole history.
 func (s *Store) RemoveMember(ctx context.Context, id, actor, target bson.ObjectID) (*Conversation, error) {
 	filter := bson.M{"_id": id, "group": true, "participants": target}
 	set := bson.M{
 		"participants": bson.M{"$filter": bson.M{"input": "$participants", "cond": bson.M{"$ne": bson.A{"$$this", target}}}},
 		"former":       bson.M{"$setUnion": bson.A{bson.M{"$ifNull": bson.A{"$former", bson.A{}}}, bson.A{target}}},
+		"inviteCode":   newInviteCode(),
 	}
 	if actor != target {
 		filter["ownerId"] = actor
-		// A kicked member still knows the old code, so it must stop working.
-		set["inviteCode"] = newInviteCode()
 	}
 	var c Conversation
 	err := s.convs.FindOneAndUpdate(ctx, filter, mongo.Pipeline{
@@ -126,12 +135,18 @@ func (s *Store) RemoveMember(ctx context.Context, id, actor, target bson.ObjectI
 	return &c, err
 }
 
-// ResetInvite replaces the invite code; only the owner may do it.
-func (s *Store) ResetInvite(ctx context.Context, id, owner bson.ObjectID) (*Conversation, error) {
+// ResetInvite replaces the invite code; only the owner may do it. A nil expiresAt means the new code never expires.
+func (s *Store) ResetInvite(ctx context.Context, id, owner bson.ObjectID, expiresAt *time.Time) (*Conversation, error) {
+	set := bson.M{"inviteCode": newInviteCode()}
+	update := bson.M{"$set": set}
+	if expiresAt != nil {
+		set["inviteExpiresAt"] = *expiresAt
+	} else {
+		update["$unset"] = bson.M{"inviteExpiresAt": ""}
+	}
 	var c Conversation
 	err := s.convs.FindOneAndUpdate(ctx,
-		bson.M{"_id": id, "group": true, "ownerId": owner, "participants": owner},
-		bson.M{"$set": bson.M{"inviteCode": newInviteCode()}}, after()).Decode(&c)
+		bson.M{"_id": id, "group": true, "ownerId": owner, "participants": owner}, update, after()).Decode(&c)
 	if errors.Is(err, mongo.ErrNoDocuments) {
 		return nil, ErrNotFound
 	}

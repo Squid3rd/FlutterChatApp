@@ -37,17 +37,23 @@ type conversationDTO struct {
 	UpdatedAt    time.Time   `json:"updatedAt"`
 
 	// Groups only.
-	Group      bool      `json:"group,omitempty"`
-	Name       string    `json:"name,omitempty"`
-	OwnerID    string    `json:"ownerId,omitempty"`
-	InviteCode string    `json:"inviteCode,omitempty"`
-	Members    []userDTO `json:"members,omitempty"`
-	Former     []userDTO `json:"former,omitempty"`
+	Group           bool       `json:"group,omitempty"`
+	Name            string     `json:"name,omitempty"`
+	OwnerID         string     `json:"ownerId,omitempty"`
+	InviteCode      string     `json:"inviteCode,omitempty"`
+	InviteExpiresAt *time.Time `json:"inviteExpiresAt,omitempty"` // unset: the code never expires
+	Members         []userDTO  `json:"members,omitempty"`
+	Former          []userDTO  `json:"former,omitempty"`
 }
 
 type authResponse struct {
 	Token string  `json:"token"`
 	User  userDTO `json:"user"`
+}
+
+type wsTicketResponse struct {
+	Ticket    string `json:"ticket"`
+	ExpiresIn int    `json:"expiresIn"` // seconds
 }
 
 // toUser is a user as other people see them: no email.
@@ -158,7 +164,12 @@ type conversationEvent struct {
 	ConversationID string `json:"conversationId"`
 }
 
+// errorEvent reports a problem with a frame the socket sent. Code, RetryAfter and ClientID are
+// additive: older clients only read Error.
 type errorEvent struct {
-	Type  string `json:"type"` // error
-	Error string `json:"error"`
+	Type       string `json:"type"` // error
+	Error      string `json:"error"`
+	Code       string `json:"code,omitempty"`       // rate_limited
+	RetryAfter int    `json:"retryAfter,omitempty"` // seconds, with rate_limited
+	ClientID   string `json:"clientId,omitempty"`   // the rejected message.send, so the client can mark it failed
 }

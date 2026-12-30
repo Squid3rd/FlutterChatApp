@@ -27,6 +27,7 @@ type Webhook struct {
 	TokenHash      string        `bson:"tokenHash"`
 	CreatedBy      bson.ObjectID `bson:"createdBy"`
 	CreatedAt      time.Time     `bson:"createdAt"`
+	Disabled       bool          `bson:"disabled,omitempty"` // its creator left the group
 }
 
 func hashToken(token string) string {
@@ -61,9 +62,10 @@ func (s *Store) Webhooks(ctx context.Context, convID bson.ObjectID) ([]Webhook, 
 	return hooks, cur.All(ctx, &hooks)
 }
 
+// WebhookByToken finds an enabled webhook; a disabled one is reported as ErrNotFound.
 func (s *Store) WebhookByToken(ctx context.Context, token string) (*Webhook, error) {
 	var h Webhook
-	err := s.hooks.FindOne(ctx, bson.M{"tokenHash": hashToken(token)}).Decode(&h)
+	err := s.hooks.FindOne(ctx, bson.M{"tokenHash": hashToken(token), "disabled": bson.M{"$ne": true}}).Decode(&h)
 	if errors.Is(err, mongo.ErrNoDocuments) {
 		return nil, ErrNotFound
 	}
@@ -75,5 +77,14 @@ func (s *Store) DeleteWebhook(ctx context.Context, convID, id bson.ObjectID) err
 	if err == nil && res.DeletedCount == 0 {
 		return ErrNotFound
 	}
+	return err
+}
+
+// DisableWebhooksBy turns off the webhooks creator made in a group. Called when they leave: they still
+// know the URLs, and nothing else would stop them posting into a group they are no longer in.
+func (s *Store) DisableWebhooksBy(ctx context.Context, convID, creator bson.ObjectID) error {
+	_, err := s.hooks.UpdateMany(ctx,
+		bson.M{"conversationId": convID, "createdBy": creator},
+		bson.M{"$set": bson.M{"disabled": true}})
 	return err
 }

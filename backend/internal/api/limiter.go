@@ -50,6 +50,26 @@ func (l *limiter) take(key string) bool {
 	return true
 }
 
+// retryAfter reports how long until key gets a new budget; zero when it has attempts left.
+func (l *limiter) retryAfter(key string) time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	b := l.hits[key]
+	if b == nil || b.n < l.max {
+		return 0
+	}
+	return max(b.reset.Sub(l.now()), 0)
+}
+
+// wait counts one attempt and returns zero if it is allowed, or how long to wait if it isn't.
+func (l *limiter) wait(key string) time.Duration {
+	if l.take(key) {
+		return 0
+	}
+	// A window that ended between the two calls still means "try again now", not "allowed".
+	return max(l.retryAfter(key), time.Second)
+}
+
 // refund gives back one attempt, for attempts that turned out to be legitimate.
 func (l *limiter) refund(key string) {
 	l.mu.Lock()

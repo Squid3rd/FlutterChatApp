@@ -36,15 +36,45 @@ type Server struct {
 	loginByAddr    *limiter // client address, against trying many emails
 	passwordByUser *limiter
 	hookByID       *limiter
+	registerByAddr *limiter
+	messagesByUser *limiter // shared by WS message.send and REST, so switching transport doesn't double it
+	readsByUser    *limiter // shared by WS read and REST, like messagesByUser
+	typingByUser   *limiter // user, across conversations; checked before the conversation lookup
+	typingByConv   *limiter // user + conversation; keyed only after membership is confirmed
+	ticketsByUser  *limiter
+
+	trustedProxies []netip.Prefix
+
+	versions *versionCache
+	tickets  *auth.Tickets
 }
 
-func New(st *store.Store, a *auth.Auth, hub *realtime.Hub) *Server {
+// Config holds tunables that come from the environment. Zero values mean the defaults.
+type Config struct {
+	RegistersPerHour int
+	// TrustedProxies are the reverse proxies whose X-Forwarded-For names the client (see clientAddr).
+	TrustedProxies []netip.Prefix
+}
+
+func New(st *store.Store, a *auth.Auth, hub *realtime.Hub, cfg Config) *Server {
+	if cfg.RegistersPerHour <= 0 {
+		cfg.RegistersPerHour = defaultRegistersPerHour
+	}
 	return &Server{
 		store: st, auth: a, hub: hub,
 		loginByAccount: newLimiter(10, 15*time.Minute),
 		loginByAddr:    newLimiter(100, 15*time.Minute),
 		passwordByUser: newLimiter(10, 15*time.Minute),
 		hookByID:       newLimiter(hooksPerMinute, time.Minute),
+		registerByAddr: newLimiter(cfg.RegistersPerHour, time.Hour),
+		messagesByUser: newLimiter(messagesPerWindow, messageWindow),
+		readsByUser:    newLimiter(readsPerWindow, readWindow),
+		typingByUser:   newLimiter(typingPerUserPerWindow, typingWindow),
+		typingByConv:   newLimiter(typingPerWindow, typingWindow),
+		ticketsByUser:  newLimiter(ticketsPerWindow, ticketWindow),
+		trustedProxies: cfg.TrustedProxies,
+		versions:       newVersionCache(time.Now),
+		tickets:        auth.NewTickets(),
 	}
 }
 
@@ -58,6 +88,8 @@ func (s *Server) Routes() http.Handler {
 	mux.Handle("GET /api/me", s.requireAuth(s.me))
 	mux.Handle("PATCH /api/me", s.requireAuth(s.updateMe))
 	mux.Handle("POST /api/me/password", s.requireAuth(s.changePassword))
+	mux.Handle("POST /api/auth/logout-all", s.requireAuth(s.logoutAll))
+	mux.Handle("POST /api/ws/ticket", s.requireAuth(s.issueWSTicket))
 	mux.Handle("GET /api/users", s.requireAuth(s.searchUsers))
 	mux.Handle("GET /api/conversations", s.requireAuth(s.listConversations))
 	mux.Handle("POST /api/conversations", s.requireAuth(s.openConversation))
@@ -78,7 +110,7 @@ func (s *Server) Routes() http.Handler {
 	mux.Handle("DELETE /api/messages/{id}", s.requireAuth(s.deleteMessage))
 
 	mux.HandleFunc("GET /ws", s.websocket)
-	return withCORS(withLogging(mux))
+	return withCORS(withSecurityHeaders(withLogging(withGzip(mux))))
 }
 
 // ---------- auth ----------
@@ -103,8 +135,14 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	case !validEmail(in.Email):
 		writeError(w, http.StatusBadRequest, "invalid email")
 		return
-	case len(in.Password) < 6:
-		writeError(w, http.StatusBadRequest, "password must be at least 6 characters")
+	}
+	if err := auth.ValidatePassword(in.Password); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// Counted after validation, so typos don't use up the budget, but before the bcrypt hash it protects.
+	if wait := s.registerByAddr.wait(clientAddr(r, s.trustedProxies)); wait > 0 {
+		writeRateLimited(w, wait, "too many sign-ups from this address, try again later")
 		return
 	}
 	hash, err := auth.HashPassword(in.Password)
@@ -133,7 +171,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "wrong email or password")
 		return
 	}
-	addr := clientAddr(r)
+	addr := clientAddr(r, s.trustedProxies)
 	account := addr + " " + email
 	if !s.loginByAddr.take(addr) {
 		tooMany(w)
@@ -146,6 +184,9 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u, err := s.store.UserByEmail(r.Context(), email)
+	if errors.Is(err, store.ErrNotFound) {
+		auth.CheckDummyPassword(in.Password) // same time as a real check, so timing doesn't reveal accounts
+	}
 	if errors.Is(err, store.ErrNotFound) || (err == nil && !auth.CheckPassword(u.PasswordHash, in.Password)) {
 		writeError(w, http.StatusUnauthorized, "wrong email or password")
 		return
@@ -160,27 +201,13 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	s.respondWithToken(w, http.StatusOK, *u)
 }
 
-// clientAddr identifies the peer for rate limiting. IPv6 is cut to its /64, since one host usually
-// controls all of it. X-Forwarded-For is ignored on purpose: clients can forge it.
-func clientAddr(r *http.Request) string {
-	ap, err := netip.ParseAddrPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	ip := ap.Addr().Unmap().WithZone("")
-	if ip.Is6() {
-		return netip.PrefixFrom(ip, 64).Masked().String()
-	}
-	return ip.String()
-}
-
 func tooMany(w http.ResponseWriter) {
 	w.Header().Set("Retry-After", "900")
 	writeError(w, http.StatusTooManyRequests, "too many attempts, try again in 15 minutes")
 }
 
 func (s *Server) respondWithToken(w http.ResponseWriter, status int, u store.User) {
-	token, err := s.auth.Issue(u.ID.Hex())
+	token, err := s.auth.Issue(u.ID.Hex(), u.TokenVersion)
 	if err != nil {
 		s.internal(w, err)
 		return
@@ -251,13 +278,17 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request, uid bson
 	if !readJSON(w, r, &in) {
 		return
 	}
-	if len(in.Next) < 6 {
-		writeError(w, http.StatusBadRequest, "new password must be at least 6 characters")
+	if err := auth.ValidatePassword(in.Next); err != nil {
+		writeError(w, http.StatusBadRequest, "new "+err.Error())
 		return
 	}
 	u, err := s.store.UserByID(r.Context(), uid)
-	if err != nil {
+	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusUnauthorized, "user no longer exists")
+		return
+	}
+	if err != nil {
+		s.internal(w, err)
 		return
 	}
 	if !s.passwordByUser.take(uid.Hex()) {
@@ -274,11 +305,15 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request, uid bson
 		s.internal(w, err)
 		return
 	}
-	if err := s.store.UpdatePassword(r.Context(), uid, hash); err != nil {
+	version, err := s.store.UpdatePassword(r.Context(), uid, hash)
+	if err != nil {
 		s.internal(w, err)
 		return
 	}
-	w.WriteHeader(http.StatusNoContent)
+	s.revoked(uid, version)
+	// Every other session is now signed out; this one carries on with a token at the new version.
+	u.TokenVersion = version
+	s.respondWithToken(w, http.StatusOK, *u)
 }
 
 // ---------- users ----------
@@ -350,6 +385,7 @@ func (s *Server) conversationDTO(ctx context.Context, c *store.Conversation, uid
 	dto := conversationDTO{ID: c.ID.Hex(), UpdatedAt: c.UpdatedAt}
 	if c.Group {
 		dto.Group, dto.Name, dto.OwnerID, dto.InviteCode = true, c.Name, c.OwnerID.Hex(), c.InviteCode
+		dto.InviteExpiresAt = c.InviteExpiresAt
 		for _, id := range c.Participants {
 			if u, ok := users[id]; ok {
 				dto.Members = append(dto.Members, s.toUser(u))
@@ -494,6 +530,10 @@ func (s *Server) listMessages(w http.ResponseWriter, r *http.Request, uid bson.O
 }
 
 func (s *Server) postMessage(w http.ResponseWriter, r *http.Request, uid bson.ObjectID) {
+	if wait := s.messagesByUser.wait(uid.Hex()); wait > 0 {
+		writeRateLimited(w, wait, sendingTooFast(wait))
+		return
+	}
 	var in struct {
 		Text     string `json:"text"`
 		ClientID string `json:"clientId"`
@@ -515,6 +555,10 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request, uid bson.Ob
 }
 
 func (s *Server) markRead(w http.ResponseWriter, r *http.Request, uid bson.ObjectID) {
+	if wait := s.readsByUser.wait(uid.Hex()); wait > 0 {
+		writeRateLimited(w, wait, sendingTooFast(wait))
+		return
+	}
 	c, ok := s.conversationFor(w, r, uid)
 	if !ok {
 		return
@@ -673,31 +717,6 @@ func participantIDs(c *store.Conversation) []string {
 // ---------- helpers ----------
 
 type authedHandler func(http.ResponseWriter, *http.Request, bson.ObjectID)
-
-func (s *Server) requireAuth(h authedHandler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if !ok {
-			writeError(w, http.StatusUnauthorized, "missing token")
-			return
-		}
-		uid, ok := s.userFromToken(token)
-		if !ok {
-			writeError(w, http.StatusUnauthorized, "invalid or expired token")
-			return
-		}
-		h(w, r, uid)
-	})
-}
-
-func (s *Server) userFromToken(token string) (bson.ObjectID, bool) {
-	sub, err := s.auth.Verify(token)
-	if err != nil {
-		return bson.ObjectID{}, false
-	}
-	uid, err := bson.ObjectIDFromHex(sub)
-	return uid, err == nil
-}
 
 func validEmail(e string) bool {
 	a, err := mail.ParseAddress(e)

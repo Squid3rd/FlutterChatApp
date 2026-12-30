@@ -29,11 +29,12 @@ type webhookDTO struct {
 	ID        string    `json:"id"`
 	Name      string    `json:"name"`
 	CreatedAt time.Time `json:"createdAt"`
-	Path      string    `json:"path,omitempty"` // contains the token; only in the create response
+	Path      string    `json:"path,omitempty"`     // contains the token; only in the create response
+	Disabled  bool      `json:"disabled,omitempty"` // its creator left the group; it rejects posts
 }
 
 func toWebhook(h store.Webhook) webhookDTO {
-	return webhookDTO{ID: h.ID.Hex(), Name: h.Name, CreatedAt: h.CreatedAt}
+	return webhookDTO{ID: h.ID.Hex(), Name: h.Name, CreatedAt: h.CreatedAt, Disabled: h.Disabled}
 }
 
 func (s *Server) listWebhooks(w http.ResponseWriter, r *http.Request, uid bson.ObjectID) {

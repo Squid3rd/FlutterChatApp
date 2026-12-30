@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -22,6 +23,20 @@ func env(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// envInt reads a whole number, falling back on a missing or malformed value (which is logged).
+func envInt(key string, fallback int) int {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		slog.Warn("ignoring malformed env var", "key", key, "value", v)
+		return fallback
+	}
+	return n
 }
 
 // checkSecret rejects missing or short secrets: whoever knows the secret can log in as anyone,
@@ -43,6 +58,12 @@ func main() {
 		os.Exit(1)
 	}
 
+	proxies, err := api.ParseTrustedProxies(os.Getenv("TRUSTED_PROXIES"))
+	if err != nil { // guessing would put every client behind the proxy under one rate-limit key
+		slog.Error("refusing to start", "err", err)
+		os.Exit(1)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -53,10 +74,17 @@ func main() {
 	}
 	defer st.Close(context.Background())
 
+	cfg := api.Config{RegistersPerHour: envInt("REGISTER_LIMIT_PER_HOUR", 0), TrustedProxies: proxies}
 	srv := &http.Server{
-		Addr:              addr,
-		Handler:           api.New(st, auth.New(secret), realtime.NewHub()).Routes(),
+		Addr:    addr,
+		Handler: api.New(st, auth.New(secret), realtime.NewHub(), cfg).Routes(),
+		// Against slowloris: a request must arrive, and its response leave, in bounded time.
+		// /ws clears both deadlines for its own connection after the upgrade request.
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    16 << 10,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
 

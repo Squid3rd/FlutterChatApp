@@ -18,8 +18,12 @@ services:
       MONGO_DB: chatapp
       JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env next to this file (see README)}
       PORT: "8080"
+      # CIDRs of reverse proxies allowed to set X-Forwarded-For (empty = use the peer address).
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+      REGISTER_LIMIT_PER_HOUR: ${REGISTER_LIMIT_PER_HOUR:-10}
     ports:
-      - "8088:8080"
+      # Loopback only: put a TLS proxy in front for anything beyond this machine (see README).
+      - "127.0.0.1:8088:8080"
 
 volumes:
   mongo-data:

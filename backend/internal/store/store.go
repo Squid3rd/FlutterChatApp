@@ -3,6 +3,7 @@ package store
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"regexp"
 	"slices"
@@ -29,6 +30,9 @@ type User struct {
 	Bio          string        `bson:"bio,omitempty"`
 	CreatedAt    time.Time     `bson:"createdAt"`
 	LastSeen     time.Time     `bson:"lastSeen"`
+	// TokenVersion is the tv claim a token needs to be valid. Bumping it revokes every token issued
+	// before. Accounts created before revocation have no field, which decodes as 0.
+	TokenVersion int `bson:"tokenVersion"`
 }
 
 type Message struct {
@@ -63,11 +67,12 @@ type Conversation struct {
 	UpdatedAt time.Time            `bson:"updatedAt"`
 
 	// Groups only.
-	Group      bool            `bson:"group,omitempty"`
-	Name       string          `bson:"name,omitempty"`
-	OwnerID    bson.ObjectID   `bson:"ownerId,omitempty"`
-	InviteCode string          `bson:"inviteCode,omitempty"`
-	Former     []bson.ObjectID `bson:"former,omitempty"` // left or removed; needed to name old messages
+	Group           bool            `bson:"group,omitempty"`
+	Name            string          `bson:"name,omitempty"`
+	OwnerID         bson.ObjectID   `bson:"ownerId,omitempty"`
+	InviteCode      string          `bson:"inviteCode,omitempty"`
+	InviteExpiresAt *time.Time      `bson:"inviteExpiresAt,omitempty"` // unset: never expires
+	Former          []bson.ObjectID `bson:"former,omitempty"`          // left or removed; needed to name old messages
 }
 
 // Peer returns the participant that is not uid. Only meaningful for 1:1 conversations.
@@ -84,6 +89,13 @@ func (c *Conversation) HasParticipant(uid bson.ObjectID) bool {
 	return slices.Contains(c.Participants, uid)
 }
 
+// opTimeout bounds every DB call whose context has no deadline of its own (e.g. a socket's read loop),
+// so a slow Mongo makes requests fail instead of piling up goroutines and pool connections.
+const opTimeout = 5 * time.Second
+
+// indexTimeout is for startup only: building a new index on a big collection takes longer than opTimeout.
+const indexTimeout = 2 * time.Minute
+
 type Store struct {
 	client *mongo.Client
 	users  *mongo.Collection
@@ -93,7 +105,7 @@ type Store struct {
 }
 
 func New(ctx context.Context, uri, dbName string) (*Store, error) {
-	client, err := mongo.Connect(options.Client().ApplyURI(uri))
+	client, err := mongo.Connect(options.Client().ApplyURI(uri).SetTimeout(opTimeout))
 	if err != nil {
 		return nil, err
 	}
@@ -110,15 +122,19 @@ func New(ctx context.Context, uri, dbName string) (*Store, error) {
 		msgs:   db.Collection("messages"),
 		hooks:  db.Collection("webhooks"),
 	}
-	return s, s.ensureIndexes(ctx)
+	idxCtx, cancelIdx := context.WithTimeout(ctx, indexTimeout)
+	defer cancelIdx()
+	return s, s.ensureIndexes(idxCtx)
 }
 
 func (s *Store) Close(ctx context.Context) error { return s.client.Disconnect(ctx) }
 
 func (s *Store) ensureIndexes(ctx context.Context) error {
-	if _, err := s.users.Indexes().CreateOne(ctx, mongo.IndexModel{
-		Keys:    bson.D{{Key: "email", Value: 1}},
-		Options: options.Index().SetUnique(true),
+	if _, err := s.users.Indexes().CreateMany(ctx, []mongo.IndexModel{
+		{Keys: bson.D{{Key: "email", Value: 1}}, Options: options.Index().SetUnique(true)},
+		// SearchUsers sorts by name and stops at its limit; with this index it walks index keys in order
+		// instead of scanning and sorting the whole collection.
+		{Keys: bson.D{{Key: "name", Value: 1}}},
 	}); err != nil {
 		return err
 	}
@@ -226,9 +242,40 @@ func (s *Store) UpdateProfile(ctx context.Context, id bson.ObjectID, name, bio s
 	return &u, err
 }
 
-func (s *Store) UpdatePassword(ctx context.Context, id bson.ObjectID, hash string) error {
-	_, err := s.users.UpdateByID(ctx, id, bson.M{"$set": bson.M{"passwordHash": hash}})
-	return err
+// UpdatePassword stores the new hash and bumps the token version in one write, so no old token
+// outlives the old password. It returns the new version.
+func (s *Store) UpdatePassword(ctx context.Context, id bson.ObjectID, hash string) (int, error) {
+	return s.updateTokenVersion(ctx, id, bson.M{
+		"$set": bson.M{"passwordHash": hash},
+		"$inc": bson.M{"tokenVersion": 1},
+	})
+}
+
+// BumpTokenVersion revokes every token issued to the user so far and returns the new version.
+func (s *Store) BumpTokenVersion(ctx context.Context, id bson.ObjectID) (int, error) {
+	return s.updateTokenVersion(ctx, id, bson.M{"$inc": bson.M{"tokenVersion": 1}})
+}
+
+// TokenVersion reads only the version, for the per-request token check.
+func (s *Store) TokenVersion(ctx context.Context, id bson.ObjectID) (int, error) {
+	var u User
+	err := s.users.FindOne(ctx, bson.M{"_id": id}, options.FindOne().SetProjection(tokenVersionOnly)).Decode(&u)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return 0, ErrNotFound
+	}
+	return u.TokenVersion, err
+}
+
+var tokenVersionOnly = bson.M{"tokenVersion": 1}
+
+func (s *Store) updateTokenVersion(ctx context.Context, id bson.ObjectID, update bson.M) (int, error) {
+	var u User
+	err := s.users.FindOneAndUpdate(ctx, bson.M{"_id": id}, update,
+		options.FindOneAndUpdate().SetReturnDocument(options.After).SetProjection(tokenVersionOnly)).Decode(&u)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return 0, ErrNotFound
+	}
+	return u.TokenVersion, err
 }
 
 func (s *Store) TouchLastSeen(ctx context.Context, id bson.ObjectID, at time.Time) error {
@@ -295,15 +342,29 @@ func (s *Store) MarkRead(ctx context.Context, convID, uid bson.ObjectID, at time
 	return err
 }
 
+// UnreadCount counts (up to 100) messages from others that uid hasn't read in c.
 func (s *Store) UnreadCount(ctx context.Context, c *Conversation, uid bson.ObjectID) (int64, error) {
 	if c.LastMessage == nil || c.LastMessage.SenderID == uid {
 		return 0, nil
 	}
 	filter := bson.M{"conversationId": c.ID, "senderId": bson.M{"$ne": uid}}
 	if t, ok := c.LastRead[uid.Hex()]; ok {
+		if !c.LastMessage.CreatedAt.After(t) {
+			return 0, nil // read up to the latest message: most chats, and no query needed
+		}
+		// Message ids carry their creation second (InsertMessage), so the _id range lets the
+		// {conversationId, _id} index skip read history; createdAt makes it exact within that second.
+		filter["_id"] = bson.M{"$gte": firstIDAt(t)}
 		filter["createdAt"] = bson.M{"$gt": t}
 	}
 	return s.msgs.CountDocuments(ctx, filter, options.Count().SetLimit(100))
+}
+
+// firstIDAt returns the smallest ObjectID created in t's second.
+func firstIDAt(t time.Time) bson.ObjectID {
+	var id bson.ObjectID
+	binary.BigEndian.PutUint32(id[:4], uint32(t.Unix()))
+	return id
 }
 
 // ---------- messages ----------

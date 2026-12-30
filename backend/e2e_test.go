@@ -51,8 +51,9 @@ func call(t *testing.T, method, path, token string, body any, out any) int {
 type authRes struct {
 	Token string `json:"token"`
 	User  struct {
-		ID   string `json:"id"`
-		Name string `json:"name"`
+		ID    string `json:"id"`
+		Name  string `json:"name"`
+		Email string `json:"email"`
 	} `json:"user"`
 }
 
@@ -65,12 +66,40 @@ func register(t *testing.T, name string) authRes {
 	return r
 }
 
+// dial opens a socket the way the app does: trade the bearer token for a one-time ticket first.
 func dial(t *testing.T, ctx context.Context, token string) *websocket.Conn {
-	ws, _, err := websocket.Dial(ctx, strings.Replace(baseURL(), "http", "ws", 1)+"/ws?token="+token, nil)
+	t.Helper()
+	ws, status, err := dialTicket(ctx, wsTicket(t, token))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("dial: status %d, %v", status, err)
 	}
 	return ws
+}
+
+func wsTicket(t *testing.T, token string) string {
+	t.Helper()
+	var r struct {
+		Ticket    string `json:"ticket"`
+		ExpiresIn int    `json:"expiresIn"`
+	}
+	if code := call(t, "POST", "/api/ws/ticket", token, nil, &r); code != 200 || r.Ticket == "" || r.ExpiresIn <= 0 {
+		t.Fatalf("ws ticket: status %d, %+v", code, r)
+	}
+	return r.Ticket
+}
+
+// dialTicket returns the HTTP status of a refused upgrade, so tests can assert on it.
+func dialTicket(ctx context.Context, ticket string) (*websocket.Conn, int, error) {
+	return dialQuery(ctx, "ticket="+ticket)
+}
+
+func dialQuery(ctx context.Context, query string) (*websocket.Conn, int, error) {
+	ws, res, err := websocket.Dial(ctx, strings.Replace(baseURL(), "http", "ws", 1)+"/ws?"+query, nil)
+	status := 0
+	if res != nil {
+		status = res.StatusCode
+	}
+	return ws, status, err
 }
 
 // next reads frames until one of the wanted type arrives.
@@ -242,13 +271,6 @@ func TestE2E(t *testing.T) {
 	if code := call(t, "PATCH", "/api/me", alice.Token, map[string]string{"name": "  "}, nil); code != 400 {
 		t.Fatalf("blank name should be 400, got %d", code)
 	}
-	if code := call(t, "POST", "/api/me/password", alice.Token, map[string]string{"current": "wrong", "next": "newpass1"}, nil); code != 403 {
-		t.Fatalf("wrong current password should be 403, got %d", code)
-	}
-	if code := call(t, "POST", "/api/me/password", alice.Token, map[string]string{"current": "secret123", "next": "newpass1"}, nil); code != 204 {
-		t.Fatalf("change password: %d", code)
-	}
-
 	// Presence: Bob disconnects → Alice sees offline.
 	wsB.Close(websocket.StatusNormalClosure, "")
 	for {

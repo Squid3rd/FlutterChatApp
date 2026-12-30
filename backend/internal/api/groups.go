@@ -1,11 +1,15 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -13,7 +17,11 @@ import (
 	"github.com/flutterchatapp/backend/internal/store"
 )
 
-const maxGroupName = 40
+const (
+	maxGroupName = 40
+	// maxInviteHours caps an invite's optional lifetime (30 days).
+	maxInviteHours = 30 * 24
+)
 
 // respondGroup writes c as seen by uid.
 func (s *Server) respondGroup(w http.ResponseWriter, r *http.Request, status int, c *store.Conversation, uid bson.ObjectID) {
@@ -146,12 +154,29 @@ func (s *Server) groupFor(w http.ResponseWriter, r *http.Request, uid bson.Objec
 	return c, true
 }
 
+// resetInvite issues a new invite code. An optional {"expiresInHours": n} makes it expire; without it
+// (or with 0) the code lasts until the next reset, leave or kick.
 func (s *Server) resetInvite(w http.ResponseWriter, r *http.Request, uid bson.ObjectID) {
+	var in struct {
+		ExpiresInHours int `json:"expiresInHours"`
+	}
+	if !readOptionalJSON(w, r, &in) {
+		return
+	}
+	if in.ExpiresInHours < 0 || in.ExpiresInHours > maxInviteHours {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("expiresInHours must be 0-%d", maxInviteHours))
+		return
+	}
 	c, ok := s.groupFor(w, r, uid, true)
 	if !ok {
 		return
 	}
-	out, err := s.store.ResetInvite(r.Context(), c.ID, uid)
+	var expiresAt *time.Time
+	if in.ExpiresInHours > 0 {
+		t := time.Now().UTC().Add(time.Duration(in.ExpiresInHours) * time.Hour)
+		expiresAt = &t
+	}
+	out, err := s.store.ResetInvite(r.Context(), c.ID, uid, expiresAt)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusConflict, "group changed meanwhile, try again")
 		return
@@ -184,7 +209,22 @@ func (s *Server) removeMember(w http.ResponseWriter, r *http.Request, uid bson.O
 		s.internal(w, err)
 		return
 	}
+	// The member is already out, so a failure here must not turn the leave into an error; it is logged
+	// because the webhook would keep working until the owner deletes it.
+	if err := s.store.DisableWebhooksBy(r.Context(), c.ID, target); err != nil {
+		slog.Error("disable webhooks of departed member", "conversation", c.ID.Hex(), "err", err)
+	}
 	s.hub.Send(conversationEvent{Type: "conversation.removed", ConversationID: c.ID.Hex()}, target.Hex())
 	s.notifyGroupChanged(out)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// readOptionalJSON is readJSON for bodies that may be missing entirely.
+func readOptionalJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	if err := json.NewDecoder(r.Body).Decode(v); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return false
+	}
+	return true
 }
