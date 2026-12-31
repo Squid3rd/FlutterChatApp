@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"strconv"
 	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // Abuse limits. All are per process, like the login limits.
@@ -26,6 +28,13 @@ const (
 	// Typing frames per user across all conversations, checked before the conversation lookup, so
 	// made-up conversation ids can neither dodge the limit nor reach the DB more than this.
 	typingPerUserPerWindow = 30
+
+	// Edits, deletes and reactions of one user together. Each one is pushed to every participant.
+	changesPerWindow = 30
+	changeWindow     = 10 * time.Second
+
+	// Longest clientId accepted with a message; the app's own are about 25 characters.
+	maxClientIDLen = 64
 
 	// Read marks per user, WS and REST. Each one is a DB write and a push to every participant.
 	readsPerWindow = 20
@@ -60,6 +69,15 @@ func sendingTooFast(d time.Duration) string {
 func writeRateLimited(w http.ResponseWriter, retry time.Duration, msg string) {
 	w.Header().Set("Retry-After", strconv.Itoa(retrySeconds(retry)))
 	writeError(w, http.StatusTooManyRequests, msg)
+}
+
+// changeAllowed takes one unit of uid's budget for changing messages, or answers 429.
+func (s *Server) changeAllowed(w http.ResponseWriter, uid bson.ObjectID) bool {
+	wait := s.changesByUser.wait(uid.Hex())
+	if wait > 0 {
+		writeRateLimited(w, wait, sendingTooFast(wait))
+	}
+	return wait == 0
 }
 
 // throttleFrame takes one unit of a WS frame's per-user budget and returns how long to wait when

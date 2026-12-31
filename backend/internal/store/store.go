@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"log/slog"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -42,6 +44,9 @@ type Message struct {
 	BotName        string        `bson:"botName,omitempty"` // set when a webhook sent it; SenderID is then the webhook
 	Text           string        `bson:"text"`
 	CreatedAt      time.Time     `bson:"createdAt"`
+	// ClientID is the sender's own id for this message. Unique per sender and conversation, so a resend
+	// after a lost confirmation finds the stored message instead of adding a copy.
+	ClientID string `bson:"clientId,omitempty"`
 
 	// Reactions maps an emoji (from an allow-list) to the users who reacted with it.
 	Reactions map[string][]bson.ObjectID `bson:"reactions,omitempty"`
@@ -152,8 +157,12 @@ func (s *Store) ensureIndexes(ctx context.Context) error {
 	}); err != nil {
 		return err
 	}
-	_, err := s.msgs.Indexes().CreateOne(ctx, mongo.IndexModel{
-		Keys: bson.D{{Key: "conversationId", Value: 1}, {Key: "_id", Value: -1}},
+	_, err := s.msgs.Indexes().CreateMany(ctx, []mongo.IndexModel{
+		{Keys: bson.D{{Key: "conversationId", Value: 1}, {Key: "_id", Value: -1}}},
+		// Partial: webhook messages and those stored before resend detection have no clientId.
+		{Keys: bson.D{{Key: "conversationId", Value: 1}, {Key: "senderId", Value: 1}, {Key: "clientId", Value: 1}},
+			Options: options.Index().SetUnique(true).
+				SetPartialFilterExpression(bson.M{"clientId": bson.M{"$exists": true}})},
 	})
 	return err
 }
@@ -369,19 +378,34 @@ func firstIDAt(t time.Time) bson.ObjectID {
 
 // ---------- messages ----------
 
-// InsertMessage stores m and updates the conversation preview + sender read marker.
-func (s *Store) InsertMessage(ctx context.Context, m *Message) error {
+// InsertMessage stores m and updates the conversation preview + sender read marker. If the sender
+// already stored a message with the same ClientID here, m becomes that one and resent is true.
+func (s *Store) InsertMessage(ctx context.Context, m *Message) (resent bool, err error) {
 	m.CreatedAt = time.Now().UTC()
 	m.ID = bson.NewObjectIDFromTimestamp(m.CreatedAt)
-	if _, err := s.msgs.InsertOne(ctx, m); err != nil {
-		return err
+	_, err = s.msgs.InsertOne(ctx, m)
+	if mongo.IsDuplicateKeyError(err) && m.ClientID != "" {
+		var stored Message
+		err = s.msgs.FindOne(ctx, bson.M{
+			"conversationId": m.ConversationID, "senderId": m.SenderID, "clientId": m.ClientID,
+		}).Decode(&stored)
+		if err == nil {
+			*m = stored
+		}
+		return err == nil, err
+	}
+	if err != nil {
+		return false, err
 	}
 	set := bson.M{"lastMessage": m, "updatedAt": m.CreatedAt}
 	if m.BotName == "" {
 		set["lastRead."+m.SenderID.Hex()] = m.CreatedAt
 	}
-	_, err := s.convs.UpdateByID(ctx, m.ConversationID, bson.M{"$set": set})
-	return err
+	// The message is stored, so it counts as sent even if this fails or the sender disconnects now.
+	if _, err := s.convs.UpdateByID(context.WithoutCancel(ctx), m.ConversationID, bson.M{"$set": set}); err != nil {
+		slog.Error("update conversation preview", "conversation", m.ConversationID.Hex(), "err", err)
+	}
+	return false, nil
 }
 
 // Messages returns up to limit messages older than `before` (if set), oldest first.
@@ -422,10 +446,13 @@ func (s *Store) updateMessage(ctx context.Context, filter, update any) (*Message
 	if err != nil {
 		return nil, err
 	}
-	// Keep the conversation preview in sync when the changed message is the latest one.
+	// Keep the conversation preview in sync when the changed message is the latest one. The preview has no
+	// edit history: it is loaded with every chat list.
+	preview := m
+	preview.Edits = nil
 	_, err = s.convs.UpdateOne(ctx,
 		bson.M{"_id": m.ConversationID, "lastMessage._id": m.ID},
-		bson.M{"$set": bson.M{"lastMessage": m}})
+		bson.M{"$set": bson.M{"lastMessage": preview}})
 	return &m, err
 }
 
@@ -449,16 +476,35 @@ func (s *Store) ToggleReaction(ctx context.Context, m *Message, uid bson.ObjectI
 	return s.updateMessage(ctx, bson.M{"_id": m.ID}, bson.M{"$addToSet": bson.M{field: uid}})
 }
 
+// Limits on the edit history of one message. It travels with the message, so without them one user
+// could make a chat heavy for everyone in it.
+const (
+	maxEdits     = 20
+	maxEditRunes = 16000
+)
+
+// TrimEdits drops the oldest versions that don't fit the history limits.
+func TrimEdits(edits []Edit) []Edit {
+	runes := 0
+	for i := len(edits) - 1; i >= 0; i-- {
+		runes += utf8.RuneCountInString(edits[i].Text)
+		if len(edits)-i > maxEdits || runes > maxEditRunes {
+			return edits[i+1:]
+		}
+	}
+	return edits
+}
+
 // EditMessage replaces the text and keeps the previous version in Edits.
-// Filtering on the old text makes a concurrent edit fail with ErrConflict instead of losing history.
+// Filtering on the version that was read makes a concurrent edit fail with ErrConflict instead of losing history.
 func (s *Store) EditMessage(ctx context.Context, m *Message, text string) (*Message, error) {
 	now := time.Now().UTC()
 	return s.updateMessage(ctx,
-		bson.M{"_id": m.ID, "text": m.Text, "deleted": bson.M{"$ne": true}},
-		bson.M{
-			"$push": bson.M{"edits": Edit{Text: m.Text, At: now}},
-			"$set":  bson.M{"text": text, "editedAt": now},
-		})
+		bson.M{"_id": m.ID, "text": m.Text, "editedAt": m.EditedAt, "deleted": bson.M{"$ne": true}},
+		bson.M{"$set": bson.M{
+			"text": text, "editedAt": now,
+			"edits": TrimEdits(append(slices.Clone(m.Edits), Edit{Text: m.Text, At: now})),
+		}})
 }
 
 // DeleteMessage soft-deletes: the line stays (so the log keeps its shape) but content and history are wiped.

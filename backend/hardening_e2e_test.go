@@ -314,3 +314,97 @@ func TestE2EHardeningWebhookDisabledWhenCreatorLeaves(t *testing.T) {
 		t.Fatalf("hook must be listed as disabled: %+v", hooks)
 	}
 }
+
+// A resend with the same clientId must not add a copy, over REST or the socket.
+func TestE2EHardeningResendIsStoredOnce(t *testing.T) {
+	a, b := register(t, "Ada"), register(t, "Ben")
+	dm := openDM(t, a, b)
+	path := "/api/conversations/" + dm + "/messages"
+	type msg struct{ ID, Text, ClientID string }
+	send := func(token, text, clientID string) (m msg, code int) {
+		code = call(t, "POST", path, token, map[string]string{"text": text, "clientId": clientID}, &m)
+		return m, code
+	}
+
+	first, code := send(a.Token, "once", "c1")
+	if code != 201 || first.ClientID != "c1" {
+		t.Fatalf("send: %d %+v", code, first)
+	}
+	if again, code := send(a.Token, "once", "c1"); code != 201 || again.ID != first.ID {
+		t.Fatalf("resend: %d, id %s, want %s", code, again.ID, first.ID)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	ws := dial(t, ctx, a.Token)
+	defer ws.CloseNow()
+	write(t, ctx, ws, map[string]string{"type": "message.send", "conversationId": dm, "text": "once", "clientId": "c1"})
+	for {
+		_, data, err := ws.Read(ctx)
+		if err != nil {
+			t.Fatalf("no confirmation for the resend: %v", err)
+		}
+		var e struct {
+			Type, ClientID string
+			Message        msg
+		}
+		json.Unmarshal(data, &e)
+		if e.Type == "message.new" {
+			if e.ClientID != "c1" || e.Message.ID != first.ID {
+				t.Fatalf("confirmation = %s", data)
+			}
+			break
+		}
+	}
+
+	// The id only counts for its sender, and messages without one are never merged.
+	send(b.Token, "ben", "c1")
+	send(a.Token, "plain", "")
+	send(a.Token, "plain", "")
+	var list []msg
+	call(t, "GET", path, b.Token, nil, &list)
+	if len(list) != 4 {
+		t.Fatalf("stored %d messages, want 4: %+v", len(list), list)
+	}
+	if _, code := send(a.Token, "x", strings.Repeat("c", 65)); code != 400 {
+		t.Errorf("oversized clientId: %d, want 400", code)
+	}
+}
+
+func TestE2EHardeningEditHistoryAndChangeLimit(t *testing.T) {
+	a, b := register(t, "Ada"), register(t, "Ben")
+	var m struct{ ID string }
+	path := "/api/conversations/" + openDM(t, a, b) + "/messages"
+	call(t, "POST", path, a.Token, map[string]string{"text": "v0"}, &m)
+	for i := 1; i <= 25; i++ {
+		if code := call(t, "PATCH", "/api/messages/"+m.ID, a.Token, map[string]string{"text": "v" + strconv.Itoa(i)}, nil); code != 200 {
+			t.Fatalf("edit %d: %d", i, code)
+		}
+	}
+	type message struct {
+		Text  string
+		Edits []struct{ Text string }
+	}
+	var list []message
+	call(t, "GET", path, b.Token, nil, &list)
+	if e := list[0].Edits; list[0].Text != "v25" || len(e) != 20 || e[0].Text != "v5" || e[19].Text != "v24" {
+		t.Errorf("history = %+v", list[0])
+	}
+	var chats []struct{ LastMessage message }
+	call(t, "GET", "/api/conversations", b.Token, nil, &chats)
+	if p := chats[0].LastMessage; p.Text != "v25" || len(p.Edits) != 0 {
+		t.Errorf("preview = %+v, want v25 without history", p)
+	}
+
+	// 25 of 30 changes are used up; reactions share the budget, per user.
+	codes := map[int]int{}
+	for range 7 {
+		codes[call(t, "POST", "/api/messages/"+m.ID+"/reactions", a.Token, map[string]string{"emoji": "🚀"}, nil)]++
+	}
+	if codes[200] != 5 || codes[429] != 2 {
+		t.Errorf("reactions after 25 edits: %v, want 5 allowed and 2 limited", codes)
+	}
+	if code := call(t, "POST", "/api/messages/"+m.ID+"/reactions", b.Token, map[string]string{"emoji": "🚀"}, nil); code != 200 {
+		t.Errorf("another user is limited too: %d", code)
+	}
+}

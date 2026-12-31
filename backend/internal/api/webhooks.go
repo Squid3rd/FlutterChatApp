@@ -147,7 +147,7 @@ func (s *Server) receiveWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m := &store.Message{ConversationID: c.ID, SenderID: h.ID, BotName: h.Name, Text: text}
-	if err := s.store.InsertMessage(r.Context(), m); err != nil {
+	if _, err := s.store.InsertMessage(r.Context(), m); err != nil {
 		slog.Error("insert webhook message", "err", err)
 		writeError(w, http.StatusInternalServerError, "could not save message")
 		return

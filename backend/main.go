@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"regexp"
 	"strconv"
 	"syscall"
 	"time"
@@ -48,6 +49,11 @@ func checkSecret(s string) error {
 	return nil
 }
 
+var uriCredentials = regexp.MustCompile(`//.*@`)
+
+// redactURI hides the user name and password of a Mongo URI, for logging.
+func redactURI(uri string) string { return uriCredentials.ReplaceAllString(uri, "//***@") }
+
 func main() {
 	addr := ":" + env("PORT", "8088")
 	mongoURI := env("MONGO_URI", "mongodb://localhost:27027")
@@ -69,7 +75,7 @@ func main() {
 
 	st, err := store.New(ctx, mongoURI, dbName)
 	if err != nil {
-		slog.Error("connect mongo", "uri", mongoURI, "err", err)
+		slog.Error("connect mongo", "uri", redactURI(mongoURI), "err", err)
 		os.Exit(1)
 	}
 	defer st.Close(context.Background())

@@ -38,6 +38,7 @@ type Server struct {
 	hookByID       *limiter
 	registerByAddr *limiter
 	messagesByUser *limiter // shared by WS message.send and REST, so switching transport doesn't double it
+	changesByUser  *limiter // edits, deletes and reactions
 	readsByUser    *limiter // shared by WS read and REST, like messagesByUser
 	typingByUser   *limiter // user, across conversations; checked before the conversation lookup
 	typingByConv   *limiter // user + conversation; keyed only after membership is confirmed
@@ -68,6 +69,7 @@ func New(st *store.Store, a *auth.Auth, hub *realtime.Hub, cfg Config) *Server {
 		hookByID:       newLimiter(hooksPerMinute, time.Minute),
 		registerByAddr: newLimiter(cfg.RegistersPerHour, time.Hour),
 		messagesByUser: newLimiter(messagesPerWindow, messageWindow),
+		changesByUser:  newLimiter(changesPerWindow, changeWindow),
 		readsByUser:    newLimiter(readsPerWindow, readWindow),
 		typingByUser:   newLimiter(typingPerUserPerWindow, typingWindow),
 		typingByConv:   newLimiter(typingPerWindow, typingWindow),
@@ -405,7 +407,9 @@ func (s *Server) conversationDTO(ctx context.Context, c *store.Conversation, uid
 		}
 	}
 	if c.LastMessage != nil {
-		m := toMessage(*c.LastMessage)
+		last := *c.LastMessage
+		last.Edits = nil // previews stored before updateMessage dropped them
+		m := toMessage(last)
 		dto.LastMessage = &m
 	}
 	n, err := s.store.UnreadCount(ctx, c, uid)
@@ -570,7 +574,8 @@ func (s *Server) markRead(w http.ResponseWriter, r *http.Request, uid bson.Objec
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// sendMessage persists a message and fans it out to every participant's sockets.
+// sendMessage persists a message and fans it out to every participant's sockets. A resend with a clientID
+// that is already stored only confirms the stored message to its sender: the others have it.
 func (s *Server) sendMessage(ctx context.Context, c *store.Conversation, uid bson.ObjectID, text, clientID string) (*store.Message, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -579,12 +584,20 @@ func (s *Server) sendMessage(ctx context.Context, c *store.Conversation, uid bso
 	if utf8.RuneCountInString(text) > maxMessageLen {
 		return nil, errors.New("message is too long")
 	}
-	m := &store.Message{ConversationID: c.ID, SenderID: uid, Text: text}
-	if err := s.store.InsertMessage(ctx, m); err != nil {
+	if len(clientID) > maxClientIDLen {
+		return nil, errors.New("clientId is too long")
+	}
+	m := &store.Message{ConversationID: c.ID, SenderID: uid, Text: text, ClientID: clientID}
+	resent, err := s.store.InsertMessage(ctx, m)
+	if err != nil {
 		slog.Error("insert message", "err", err)
 		return nil, errors.New("could not save message")
 	}
-	s.hub.Send(messageEvent{Type: "message.new", Message: toMessage(*m), ClientID: clientID}, participantIDs(c)...)
+	to := participantIDs(c)
+	if resent {
+		to = []string{uid.Hex()}
+	}
+	s.hub.Send(messageEvent{Type: "message.new", Message: toMessage(*m), ClientID: clientID}, to...)
 	return m, nil
 }
 
@@ -650,6 +663,9 @@ func (s *Server) respondMessageUpdate(w http.ResponseWriter, c *store.Conversati
 }
 
 func (s *Server) react(w http.ResponseWriter, r *http.Request, uid bson.ObjectID) {
+	if !s.changeAllowed(w, uid) {
+		return
+	}
 	var in struct {
 		Emoji string `json:"emoji"`
 	}
@@ -669,6 +685,9 @@ func (s *Server) react(w http.ResponseWriter, r *http.Request, uid bson.ObjectID
 }
 
 func (s *Server) editMessage(w http.ResponseWriter, r *http.Request, uid bson.ObjectID) {
+	if !s.changeAllowed(w, uid) {
+		return
+	}
 	var in struct {
 		Text string `json:"text"`
 	}
@@ -694,6 +713,9 @@ func (s *Server) editMessage(w http.ResponseWriter, r *http.Request, uid bson.Ob
 
 // deleteMessage lets senders delete their own messages, and group owners delete webhook messages.
 func (s *Server) deleteMessage(w http.ResponseWriter, r *http.Request, uid bson.ObjectID) {
+	if !s.changeAllowed(w, uid) {
+		return
+	}
 	m, c, ok := s.messageFor(w, r, uid, false)
 	if !ok {
 		return

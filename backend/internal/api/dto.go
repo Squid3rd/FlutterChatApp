@@ -26,6 +26,7 @@ type messageDTO struct {
 	Edits          []editDTO     `json:"edits,omitempty"`
 	EditedAt       *time.Time    `json:"editedAt,omitempty"`
 	Deleted        bool          `json:"deleted,omitempty"`
+	ClientID       string        `json:"clientId,omitempty"` // lets the sender's app match it to an unconfirmed send
 }
 
 type conversationDTO struct {
@@ -97,6 +98,7 @@ func toMessage(m store.Message) messageDTO {
 		CreatedAt:      m.CreatedAt,
 		EditedAt:       m.EditedAt,
 		Deleted:        m.Deleted,
+		ClientID:       m.ClientID,
 	}
 	for _, e := range allowedReactions {
 		if ids := m.Reactions[e]; len(ids) > 0 {
@@ -107,7 +109,7 @@ func toMessage(m store.Message) messageDTO {
 			dto.Reactions = append(dto.Reactions, r)
 		}
 	}
-	for _, e := range m.Edits {
+	for _, e := range store.TrimEdits(m.Edits) { // messages edited before the limits may hold more
 		dto.Edits = append(dto.Edits, editDTO(e))
 	}
 	return dto
