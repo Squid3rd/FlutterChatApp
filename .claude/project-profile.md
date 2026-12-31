@@ -81,7 +81,7 @@ Flutter SDK lives at `C:\src\flutter` (on user PATH).
 - Webhook messages carry `botName`, and their `senderId` is the webhook, not a user. Only the token hash is stored;
   the token is a credential, so keep `/api/hooks/*` paths out of logs (`logPath`).
 - Never send another user's email: `toUser` for others, `toSelf` for the account owner.
-- Messages: soft delete; edits keep history in `edits[]`; reactions are an allow-list (`allowedReactions` in both `dto.go` and `models.dart` — keep in sync).
+- Messages: soft delete; edits keep history in `edits[]`, trimmed by `store.TrimEdits` and never in `lastMessage`; `clientId` is unique per sender + conversation, so a resend returns the stored message; reactions are an allow-list (`allowedReactions` in both `dto.go` and `models.dart` — keep in sync).
 - App state: `ChangeNotifier` + `provider`; `ChatStore._upsert` keeps one `User` instance per id; optimistic send with `clientId`.
 - UI: only design tokens (`context.dev`, `Space`, `Radii`, `TypeScale`, `Motion.of`); one primary `DevButton` per view;
   durations via `Motion.of(context, …)`; follow the checklist in `app/DESIGN.md`.

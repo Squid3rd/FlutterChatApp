@@ -31,6 +31,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Messages keep at most 20 previous versions and 16,000 characters of history. Chat list previews no longer carry it.
 - Passwords must be 8 characters to 72 bytes. Longer passwords return 400 instead of 500.
 - Invite codes rotate whenever a member leaves or is kicked.
 - A slow WebSocket client is closed with 1013 instead of silently losing events.
@@ -39,8 +40,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Unread counts skip read conversations and use the `_id` index.
 - JSON responses of 1 KB or more are gzipped when the client accepts it.
 
+### Fixed
+
+- Resending a message after a lost confirmation no longer stores it twice: `clientId` is unique per sender and
+  conversation (new partial index on `messages`, created at startup; existing messages are not touched). The app also
+  recognises such a message on reload instead of showing a failed copy.
+
 ### Security
 
+- Edits, deletes and reactions are limited to 30 per 10 s per user.
+- The Mongo user name and password are no longer logged when the connection fails.
 - Token revocation: logout-all and password change bump the user's `tokenVersion`. Old tokens get 401 and open
   sockets close with 4001.
 - Tokens no longer appear in URLs or proxy logs (WS ticket replaces `?token=`).

@@ -51,7 +51,8 @@ flutter run -d chrome               # หรือ windows / emulator android / 
 ```
 
 - Android emulator ใช้ `10.0.2.2:8088` ให้อัตโนมัติ
-- ถ้ารันบนมือถือจริง ให้ชี้ไปที่ IP ของเครื่อง: `flutter run --dart-define=API_URL=http://192.168.x.x:8088`
+- ถ้ารันบนมือถือจริง ให้ต่อ Wi-Fi วงเดียวกับเครื่อง แล้วชี้ไปที่ IP ของเครื่อง: `flutter run --dart-define=API_URL=http://192.168.x.x:8088`
+  ต้องรัน backend ด้วย `go run .` เพราะ backend ใน Docker รับเฉพาะจากเครื่องตัวเอง (`127.0.0.1`) และถ้า Windows Firewall ถาม ให้อนุญาต
 - ถ้าจะทดสอบแชท ให้เปิดสองหน้าต่าง (เช่น Chrome + Windows) แล้วสมัครสองบัญชี
 
 ## Environment ของ backend
@@ -82,7 +83,7 @@ REST (ทุก endpoint ยกเว้น register/login และ webhook ต
 | GET | `/api/conversations` | รายการแชท + ข้อความล่าสุด + unread |
 | POST | `/api/conversations` | `{userId}` → เปิด/สร้างห้อง 1:1 |
 | GET | `/api/conversations/{id}/messages?before=&limit=` | ประวัติข้อความ (แบ่งหน้าด้วย id) |
-| POST | `/api/conversations/{id}/messages` | `{text, clientId?}` (ใช้ตอน socket หลุด) นับรวมกับ `message.send` ทาง socket |
+| POST | `/api/conversations/{id}/messages` | `{text, clientId?}` (ใช้ตอน socket หลุด) นับรวมกับ `message.send` ทาง socket ส่ง `clientId` เดิมซ้ำจะได้ข้อความเดิมกลับมา ไม่เก็บซ้ำ (ยาวไม่เกิน 64 ตัวอักษร) |
 | POST | `/api/conversations/{id}/read` | อ่านแล้ว นับรวมกับ `read` ทาง socket |
 | POST | `/api/groups` | `{name, userIds}` สร้างกลุ่ม (สูงสุด 50 คน) |
 | POST | `/api/invites/preview` | `{code}` → `{name, members, joined}` ดูก่อนเข้ากลุ่ม |
@@ -120,7 +121,7 @@ WebSocket: `GET /ws?ticket=<ticket>` (ขอ ticket จาก `POST /api/ws/tick
 - client → server: `message.send {conversationId, text, clientId}`, `typing {conversationId}`, `read {conversationId}`
 - server → client: `message.new {message, clientId}`, `typing`, `read {userId, at}`, `presence {userId, online, lastSeen}`, `user.updated {user}`, `conversation.updated {conversationId}` (ให้โหลดรายการแชทใหม่), `conversation.removed {conversationId}`, `error {error, code?, retryAfter?, clientId?}`
 - `error`: `code: "rate_limited"` พร้อม `retryAfter` (วินาที) เมื่อส่งเร็วเกิน; `clientId` ส่งกลับมาทุกครั้งที่ `message.send` ถูกปฏิเสธ (รวมถึงหาห้องไม่เจอ) เพื่อให้แอปเปลี่ยนข้อความที่ค้างเป็น "ส่งไม่สำเร็จ"
-- Rate limit: ข้อความ 30 ต่อ 10 วินาทีต่อผู้ใช้ (รวม REST); `typing` 30 ต่อ 10 วินาทีต่อผู้ใช้ และ 10 ต่อ 10 วินาทีต่อห้อง; `read` 20 ต่อ 10 วินาทีต่อผู้ใช้ (รวม REST); ทุก frame รวมกัน 40 ต่อ 2 วินาทีต่อ socket; socket ได้ไม่เกิน 10 อันต่อผู้ใช้
+- Rate limit: ข้อความ 30 ต่อ 10 วินาทีต่อผู้ใช้ (รวม REST); `typing` 30 ต่อ 10 วินาทีต่อผู้ใช้ และ 10 ต่อ 10 วินาทีต่อห้อง; `read` 20 ต่อ 10 วินาทีต่อผู้ใช้ (รวม REST); แก้ ลบ และ react รวมกัน 30 ต่อ 10 วินาทีต่อผู้ใช้; ทุก frame รวมกัน 40 ต่อ 2 วินาทีต่อ socket; socket ได้ไม่เกิน 10 อันต่อผู้ใช้
 - Close code: `1008` เกิน 10 socket ต่อผู้ใช้ หรือส่ง frame ต่อทั้งที่โดน rate limit ไปแล้วอีกหนึ่งรอบ; `1013` client รับ event ไม่ทัน หรือ server มีปัญหาชั่วคราว ให้ต่อใหม่แล้ว sync; `4001` session ถูกเพิกถอน (logout-all หรือเปลี่ยนรหัสผ่าน) ให้ออกจากระบบ
 
 ## ทดสอบ
