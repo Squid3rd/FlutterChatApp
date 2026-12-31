@@ -174,7 +174,7 @@ func (s *Server) handleFrame(ctx context.Context, conn *realtime.Conn, uid bson.
 	}
 	switch f.Type {
 	case "message.send":
-		if _, err := s.sendMessage(ctx, c, uid, f.Text, f.ClientID); err != nil {
+		if _, err := s.sendMessage(ctx, c, uid, f.Text, f.ClientID, f.ReplyTo); err != nil {
 			fail(err.Error())
 		}
 	case "typing":

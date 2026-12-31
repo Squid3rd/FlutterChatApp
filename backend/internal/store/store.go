@@ -47,6 +47,8 @@ type Message struct {
 	// ClientID is the sender's own id for this message. Unique per sender and conversation, so a resend
 	// after a lost confirmation finds the stored message instead of adding a copy.
 	ClientID string `bson:"clientId,omitempty"`
+	// ReplyTo is the message this one answers. Only its id is kept, so a quote never outlives an edit or delete.
+	ReplyTo *bson.ObjectID `bson:"replyTo,omitempty"`
 
 	// Reactions maps an emoji (from an allow-list) to the users who reacted with it.
 	Reactions map[string][]bson.ObjectID `bson:"reactions,omitempty"`
@@ -434,6 +436,27 @@ func (s *Store) MessageByID(ctx context.Context, id bson.ObjectID) (*Message, er
 		return nil, ErrNotFound
 	}
 	return &m, err
+}
+
+// MessagesByIDs returns those of the given messages that belong to the conversation.
+func (s *Store) MessagesByIDs(ctx context.Context, convID bson.ObjectID, ids []bson.ObjectID) (map[bson.ObjectID]Message, error) {
+	out := make(map[bson.ObjectID]Message, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	cur, err := s.msgs.Find(ctx, bson.M{"_id": bson.M{"$in": ids}, "conversationId": convID},
+		options.Find().SetProjection(bson.M{"edits": 0, "reactions": 0}))
+	if err != nil {
+		return nil, err
+	}
+	var msgs []Message
+	if err := cur.All(ctx, &msgs); err != nil {
+		return nil, err
+	}
+	for _, m := range msgs {
+		out[m.ID] = m
+	}
+	return out, nil
 }
 
 func (s *Store) updateMessage(ctx context.Context, filter, update any) (*Message, error) {

@@ -27,6 +27,16 @@ type messageDTO struct {
 	EditedAt       *time.Time    `json:"editedAt,omitempty"`
 	Deleted        bool          `json:"deleted,omitempty"`
 	ClientID       string        `json:"clientId,omitempty"` // lets the sender's app match it to an unconfirmed send
+	ReplyTo        *quoteDTO     `json:"replyTo,omitempty"`
+}
+
+// quoteDTO is the message a reply answers, as it is now. Text is cut to maxQuoteLen and empty once deleted.
+type quoteDTO struct {
+	ID       string `json:"id"`
+	SenderID string `json:"senderId"`
+	BotName  string `json:"botName,omitempty"`
+	Text     string `json:"text"`
+	Deleted  bool   `json:"deleted,omitempty"`
 }
 
 type conversationDTO struct {
@@ -88,6 +98,7 @@ type editDTO struct {
 // allowedReactions is both the allow-list and the display order.
 var allowedReactions = []string{"👍", "🚀", "👀", "❤️", "😂", "LGTM"}
 
+// toMessage renders m without what it replies to; see messageDTOs.
 func toMessage(m store.Message) messageDTO {
 	dto := messageDTO{
 		ID:             m.ID.Hex(),
@@ -123,6 +134,7 @@ type clientFrame struct {
 	ConversationID string `json:"conversationId"`
 	Text           string `json:"text,omitempty"`
 	ClientID       string `json:"clientId,omitempty"`
+	ReplyTo        string `json:"replyTo,omitempty"`
 }
 
 type messageEvent struct {

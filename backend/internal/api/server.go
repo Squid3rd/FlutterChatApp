@@ -526,9 +526,10 @@ func (s *Server) listMessages(w http.ResponseWriter, r *http.Request, uid bson.O
 		s.internal(w, err)
 		return
 	}
-	out := make([]messageDTO, 0, len(msgs))
-	for _, m := range msgs {
-		out = append(out, toMessage(m))
+	out, err := s.messageDTOs(r.Context(), c.ID, msgs...)
+	if err != nil {
+		s.internal(w, err)
+		return
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -541,6 +542,7 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request, uid bson.Ob
 	var in struct {
 		Text     string `json:"text"`
 		ClientID string `json:"clientId"`
+		ReplyTo  string `json:"replyTo"`
 	}
 	// Read the body first: a client could stall it, and membership must be checked after that.
 	if !readJSON(w, r, &in) {
@@ -550,12 +552,12 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request, uid bson.Ob
 	if !ok {
 		return
 	}
-	m, err := s.sendMessage(r.Context(), c, uid, in.Text, in.ClientID)
+	m, err := s.sendMessage(r.Context(), c, uid, in.Text, in.ClientID, in.ReplyTo)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusCreated, toMessage(*m))
+	writeJSON(w, http.StatusCreated, m)
 }
 
 func (s *Server) markRead(w http.ResponseWriter, r *http.Request, uid bson.ObjectID) {
@@ -576,7 +578,7 @@ func (s *Server) markRead(w http.ResponseWriter, r *http.Request, uid bson.Objec
 
 // sendMessage persists a message and fans it out to every participant's sockets. A resend with a clientID
 // that is already stored only confirms the stored message to its sender: the others have it.
-func (s *Server) sendMessage(ctx context.Context, c *store.Conversation, uid bson.ObjectID, text, clientID string) (*store.Message, error) {
+func (s *Server) sendMessage(ctx context.Context, c *store.Conversation, uid bson.ObjectID, text, clientID, replyTo string) (*messageDTO, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return nil, errors.New("message is empty")
@@ -587,7 +589,11 @@ func (s *Server) sendMessage(ctx context.Context, c *store.Conversation, uid bso
 	if len(clientID) > maxClientIDLen {
 		return nil, errors.New("clientId is too long")
 	}
-	m := &store.Message{ConversationID: c.ID, SenderID: uid, Text: text, ClientID: clientID}
+	target, err := s.replyTarget(ctx, c, replyTo)
+	if err != nil {
+		return nil, err
+	}
+	m := &store.Message{ConversationID: c.ID, SenderID: uid, Text: text, ClientID: clientID, ReplyTo: target}
 	resent, err := s.store.InsertMessage(ctx, m)
 	if err != nil {
 		slog.Error("insert message", "err", err)
@@ -597,8 +603,9 @@ func (s *Server) sendMessage(ctx context.Context, c *store.Conversation, uid bso
 	if resent {
 		to = []string{uid.Hex()}
 	}
-	s.hub.Send(messageEvent{Type: "message.new", Message: toMessage(*m), ClientID: clientID}, to...)
-	return m, nil
+	dto := s.messageDTO(context.WithoutCancel(ctx), *m)
+	s.hub.Send(messageEvent{Type: "message.new", Message: dto, ClientID: clientID}, to...)
+	return &dto, nil
 }
 
 func (s *Server) doMarkRead(ctx context.Context, c *store.Conversation, uid bson.ObjectID) error {
@@ -648,7 +655,7 @@ func (s *Server) messageFor(w http.ResponseWriter, r *http.Request, uid bson.Obj
 	return m, c, true
 }
 
-func (s *Server) respondMessageUpdate(w http.ResponseWriter, c *store.Conversation, m *store.Message, err error) {
+func (s *Server) respondMessageUpdate(w http.ResponseWriter, r *http.Request, c *store.Conversation, m *store.Message, err error) {
 	if errors.Is(err, store.ErrConflict) {
 		writeError(w, http.StatusConflict, "message changed meanwhile, try again")
 		return
@@ -657,7 +664,7 @@ func (s *Server) respondMessageUpdate(w http.ResponseWriter, c *store.Conversati
 		s.internal(w, err)
 		return
 	}
-	dto := toMessage(*m)
+	dto := s.messageDTO(r.Context(), *m)
 	s.hub.Send(messageUpdatedEvent{Type: "message.updated", Message: dto}, participantIDs(c)...)
 	writeJSON(w, http.StatusOK, dto)
 }
@@ -681,7 +688,7 @@ func (s *Server) react(w http.ResponseWriter, r *http.Request, uid bson.ObjectID
 		return
 	}
 	out, err := s.store.ToggleReaction(r.Context(), m, uid, in.Emoji)
-	s.respondMessageUpdate(w, c, out, err)
+	s.respondMessageUpdate(w, r, c, out, err)
 }
 
 func (s *Server) editMessage(w http.ResponseWriter, r *http.Request, uid bson.ObjectID) {
@@ -704,11 +711,11 @@ func (s *Server) editMessage(w http.ResponseWriter, r *http.Request, uid bson.Ob
 		return
 	}
 	if text == m.Text {
-		writeJSON(w, http.StatusOK, toMessage(*m))
+		writeJSON(w, http.StatusOK, s.messageDTO(r.Context(), *m))
 		return
 	}
 	out, err := s.store.EditMessage(r.Context(), m, text)
-	s.respondMessageUpdate(w, c, out, err)
+	s.respondMessageUpdate(w, r, c, out, err)
 }
 
 // deleteMessage lets senders delete their own messages, and group owners delete webhook messages.
@@ -725,7 +732,7 @@ func (s *Server) deleteMessage(w http.ResponseWriter, r *http.Request, uid bson.
 		return
 	}
 	out, err := s.store.DeleteMessage(r.Context(), m)
-	s.respondMessageUpdate(w, c, out, err)
+	s.respondMessageUpdate(w, r, c, out, err)
 }
 
 func participantIDs(c *store.Conversation) []string {
