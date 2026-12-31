@@ -16,6 +16,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Reply to a message, from the hover toolbar, the long-press menu or Ctrl+K. Sends accept `replyTo` (a message id in
+  the same conversation) and messages carry the original as `replyTo: {id, senderId, botName?, text, deleted?}`.
+  Tapping the quote jumps to the original. Quotes follow edits and deletes.
 - `POST /api/auth/logout-all` (204): signs out every device, including this one.
 - `POST /api/ws/ticket` → `{ticket, expiresIn}`: single-use WebSocket ticket, valid for 30 s.
 - WebSocket close codes: `1008` (too many sockets or frame flood), `1013` (slow client or temporary server error;

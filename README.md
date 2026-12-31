@@ -11,7 +11,7 @@ FlutterChatApp/
 
 ## ฟีเจอร์หลัก
 
-- แชท 1:1 และกลุ่ม (สูงสุด 50 คน) แบบ realtime: typing, อ่านแล้ว, online/last seen, แก้ไข/ลบข้อความ, reaction
+- แชท 1:1 และกลุ่ม (สูงสุด 50 คน) แบบ realtime: typing, อ่านแล้ว, online/last seen, แก้ไข/ลบข้อความ, ตอบกลับข้อความ, reaction
 - Markdown, code block มี syntax highlight และ diff, slash command (`/help`, `/theme` และอื่น ๆ)
 - `Ctrl+K` (macOS: `⌘K`) ในห้องแชท เปิด command palette: slash command, กระโดดไปแชทอื่น, แก้ข้อความล่าสุด, react, สลับธีม
 - ธีม: เลือกโหมด system / light / dark และ palette `devchat`, `dracula`, `solarized`, `matrix` ได้ที่ Profile → `// appearance` (จำค่าไว้ในเครื่อง)
@@ -83,7 +83,7 @@ REST (ทุก endpoint ยกเว้น register/login และ webhook ต
 | GET | `/api/conversations` | รายการแชท + ข้อความล่าสุด + unread |
 | POST | `/api/conversations` | `{userId}` → เปิด/สร้างห้อง 1:1 |
 | GET | `/api/conversations/{id}/messages?before=&limit=` | ประวัติข้อความ (แบ่งหน้าด้วย id) |
-| POST | `/api/conversations/{id}/messages` | `{text, clientId?}` (ใช้ตอน socket หลุด) นับรวมกับ `message.send` ทาง socket ส่ง `clientId` เดิมซ้ำจะได้ข้อความเดิมกลับมา ไม่เก็บซ้ำ (ยาวไม่เกิน 64 ตัวอักษร) |
+| POST | `/api/conversations/{id}/messages` | `{text, clientId?, replyTo?}` (ใช้ตอน socket หลุด) นับรวมกับ `message.send` ทาง socket ส่ง `clientId` เดิมซ้ำจะได้ข้อความเดิมกลับมา ไม่เก็บซ้ำ (ยาวไม่เกิน 64 ตัวอักษร) |
 | POST | `/api/conversations/{id}/read` | อ่านแล้ว นับรวมกับ `read` ทาง socket |
 | POST | `/api/groups` | `{name, userIds}` สร้างกลุ่ม (สูงสุด 50 คน) |
 | POST | `/api/invites/preview` | `{code}` → `{name, members, joined}` ดูก่อนเข้ากลุ่ม |
@@ -118,8 +118,9 @@ make test 2>&1 | tail -n 40 | curl --data-binary @- "$AURORA_WEBHOOK"
 
 WebSocket: `GET /ws?ticket=<ticket>` (ขอ ticket จาก `POST /api/ws/ticket` ก่อน ไม่รับ `?token=` แล้ว เพราะ URL ไปโผล่ใน log ของ proxy)
 
-- client → server: `message.send {conversationId, text, clientId}`, `typing {conversationId}`, `read {conversationId}`
+- client → server: `message.send {conversationId, text, clientId, replyTo?}`, `typing {conversationId}`, `read {conversationId}`
 - server → client: `message.new {message, clientId}`, `typing`, `read {userId, at}`, `presence {userId, online, lastSeen}`, `user.updated {user}`, `conversation.updated {conversationId}` (ให้โหลดรายการแชทใหม่), `conversation.removed {conversationId}`, `error {error, code?, retryAfter?, clientId?}`
+- `replyTo` ตอนส่งคือ id ของข้อความในห้องเดียวกัน ตอนรับเป็น `{id, senderId, botName?, text, deleted?}` ของต้นฉบับ ณ ตอนนั้น (ตัดที่ 200 ตัวอักษร และว่างเมื่อต้นฉบับถูกลบ) เมื่อต้นฉบับเปลี่ยน client อัปเดต quote เองจาก `message.updated`
 - `error`: `code: "rate_limited"` พร้อม `retryAfter` (วินาที) เมื่อส่งเร็วเกิน; `clientId` ส่งกลับมาทุกครั้งที่ `message.send` ถูกปฏิเสธ (รวมถึงหาห้องไม่เจอ) เพื่อให้แอปเปลี่ยนข้อความที่ค้างเป็น "ส่งไม่สำเร็จ"
 - Rate limit: ข้อความ 30 ต่อ 10 วินาทีต่อผู้ใช้ (รวม REST); `typing` 30 ต่อ 10 วินาทีต่อผู้ใช้ และ 10 ต่อ 10 วินาทีต่อห้อง; `read` 20 ต่อ 10 วินาทีต่อผู้ใช้ (รวม REST); แก้ ลบ และ react รวมกัน 30 ต่อ 10 วินาทีต่อผู้ใช้; ทุก frame รวมกัน 40 ต่อ 2 วินาทีต่อ socket; socket ได้ไม่เกิน 10 อันต่อผู้ใช้
 - Close code: `1008` เกิน 10 socket ต่อผู้ใช้ หรือส่ง frame ต่อทั้งที่โดน rate limit ไปแล้วอีกหนึ่งรอบ; `1013` client รับ event ไม่ทัน หรือ server มีปัญหาชั่วคราว ให้ต่อใหม่แล้ว sync; `4001` session ถูกเพิกถอน (logout-all หรือเปลี่ยนรหัสผ่าน) ให้ออกจากระบบ
