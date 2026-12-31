@@ -112,7 +112,7 @@ class _FakeApi extends ApiClient {
 
   @override
   Future<Message> sendMessage(String conversationId, String text, String clientId) async =>
-      Message.fromJson(_message('sent', 'u1', text), clientId: clientId);
+      Message.fromJson({..._message('sent', 'u1', text), 'clientId': clientId});
 }
 
 void main() {

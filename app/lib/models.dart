@@ -76,6 +76,8 @@ class Message {
   String text;
   DateTime createdAt;
   MessageStatus status;
+
+  /// Our own id for a message we sent, known to the server too. It tells an unconfirmed message from a lost one.
   final String? clientId;
   List<Reaction> reactions;
 
@@ -95,14 +97,14 @@ class Message {
     deleted = o.deleted;
   }
 
-  factory Message.fromJson(Map<String, dynamic> j, {String? clientId}) => Message(
+  factory Message.fromJson(Map<String, dynamic> j) => Message(
     id: j['id'] as String,
     conversationId: j['conversationId'] as String,
     senderId: j['senderId'] as String,
     text: j['text'] as String? ?? '',
     createdAt: DateTime.parse(j['createdAt'] as String).toLocal(),
     botName: j['botName'] as String?,
-    clientId: clientId,
+    clientId: j['clientId'] as String?,
     reactions: [
       for (final r in (j['reactions'] as List?) ?? const [])
         Reaction(r['emoji'] as String, [for (final id in r['userIds'] as List) id as String]),

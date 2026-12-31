@@ -296,6 +296,15 @@ class ChatStore extends ChangeNotifier {
   /// Puts the server's newest [page] in place of the same stretch of the list. [changes] wins over [page].
   void _mergePage(String conversationId, List<Message> page, Map<String, Message> changes, {required bool keepOlder}) {
     final current = _messages[conversationId] ?? const <Message>[];
+    // Sent after all: the server stored it, only the confirmation got lost.
+    final stored = {
+      for (final m in page)
+        if (m.senderId == me.id && m.clientId != null) m.clientId: m,
+    };
+    for (final m in current) {
+      if (m.status == MessageStatus.sent) continue;
+      if (stored[m.clientId] case final s?) _confirm(m, s);
+    }
     final byId = {
       for (final m in current)
         if (m.status == MessageStatus.sent && !m.isSystem) m.id: m,
@@ -327,6 +336,11 @@ class ChatStore extends ChangeNotifier {
     ];
     if (older.isEmpty) _hasMore[conversationId] = !wholeHistory;
   }
+
+  void _confirm(Message pending, Message stored) => pending
+    ..id = stored.id
+    ..createdAt = stored.createdAt
+    ..status = MessageStatus.sent;
 
   /// Keeps the [existing] object, because widgets and edits in progress refer to it.
   Message _newest(Message loaded, Message? existing, Map<String, Message> changes) {
@@ -427,6 +441,7 @@ class ChatStore extends ChangeNotifier {
         .then(
           (saved) => _applyIncoming(saved, msg.clientId),
           onError: (Object e) {
+            if (msg.status != MessageStatus.sending) return; // a reload already found it stored
             msg.status = MessageStatus.failed;
             if (e is ApiException && e.isRateLimited) {
               addSystemLine(msg.conversationId, 'error: ${e.message}');
@@ -572,10 +587,7 @@ class ChatStore extends ChangeNotifier {
     final sameId = list?.indexWhere((x) => x.id == m.id) ?? -1;
     final pending = clientId == null ? null : list?.where((x) => x.clientId == clientId).firstOrNull;
     if (list != null && pending != null) {
-      pending
-        ..id = m.id
-        ..createdAt = m.createdAt
-        ..status = MessageStatus.sent;
+      _confirm(pending, m);
       // A reload got here before this confirmation: keep one copy, in the reloaded place.
       if (sameId >= 0 && !identical(list[sameId], pending)) {
         pending.applyFrom(list[sameId]);
@@ -596,7 +608,11 @@ class ChatStore extends ChangeNotifier {
       refreshConversations();
       return;
     }
-    _touchConversation(m.conversationId, m);
+    // A resend can confirm a message that others have written after.
+    final last = c.lastMessage;
+    if (last == null || last.status != MessageStatus.sent || last.id.compareTo(m.id) <= 0) {
+      _touchConversation(m.conversationId, m);
+    }
     if (!mine) {
       c.unread++;
       _markReadIfShown(m.conversationId);

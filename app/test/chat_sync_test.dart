@@ -224,6 +224,41 @@ void main() {
       expect(store.messages('c1')![2], same(mine));
     });
 
+    test('a send whose confirmation was lost is found by its client id, not shown as a failed copy', () async {
+      await loaded(_page(1, 2));
+      store.send('c1', 'mine');
+      final mine = store.messages('c1')!.last..status = MessageStatus.failed;
+      await loaded([
+        ..._page(1, 2),
+        Message.fromJson({..._json(3, sender: 'u1', text: 'mine'), 'clientId': mine.clientId}),
+        ..._page(4, 4),
+      ]);
+      expect(ids(), range(1, 4));
+      expect(store.messages('c1')![2], same(mine));
+      expect(mine.status, MessageStatus.sent);
+    });
+
+    test('a client id from someone else does not confirm our message', () async {
+      store.send('c1', 'mine');
+      final mine = store.messages('c1')!.last;
+      await loaded([
+        Message.fromJson({..._json(1), 'clientId': mine.clientId}),
+      ]);
+      expect(store.messages('c1'), hasLength(2));
+      expect(mine.status, MessageStatus.sending);
+    });
+
+    test('confirming a resend does not put an old message in the preview', () async {
+      await loaded(_page(1, 1));
+      store.send('c1', 'mine');
+      final mine = store.messages('c1')!.last..status = MessageStatus.failed;
+      arrives(3);
+      arrives(2, sender: 'u1', clientId: mine.clientId); // stored at the first attempt, before 3
+      expect(mine.status, MessageStatus.sent);
+      expect(store.messages('c1'), hasLength(3));
+      expect(store.conversation('c1')!.lastMessage!.id, _id(3));
+    });
+
     test('an older answer that comes last is ignored', () async {
       store.loadMessages('c1');
       store.loadMessages('c1');

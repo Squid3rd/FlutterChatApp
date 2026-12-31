@@ -292,6 +292,6 @@ class ApiClient {
 
   Future<Message> sendMessage(String conversationId, String text, String clientId) async {
     final j = await _post('/api/conversations/$conversationId/messages', {'text': text, 'clientId': clientId});
-    return Message.fromJson(j as Map<String, dynamic>, clientId: clientId);
+    return Message.fromJson(j as Map<String, dynamic>);
   }
 }
