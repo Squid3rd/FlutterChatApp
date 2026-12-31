@@ -236,7 +236,7 @@ class _DesignGalleryState extends State<DesignGallery> {
             HintBar(
               hint: Hint(
                 id: 'demo',
-                text: 'กดค้างที่ข้อความ เพื่อ react คัดลอก แก้ไข หรือลบ',
+                text: 'กดค้างที่ข้อความ เพื่อ react ตอบกลับ คัดลอก แก้ไข หรือลบ',
                 onGotIt: () {},
                 onHideTips: () {},
               ),

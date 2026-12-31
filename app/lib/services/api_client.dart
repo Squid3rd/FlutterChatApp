@@ -46,6 +46,7 @@ const _serverErrors = {
   'message must be 1-4000 characters': 'ข้อความต้องมี 1-4000 ตัวอักษร',
   'message is empty': 'ข้อความว่างอยู่ พิมพ์ข้อความก่อนส่ง',
   'message is too long': 'ข้อความยาวเกิน 4000 ตัวอักษร แบ่งส่งเป็นหลายข้อความ',
+  'the message you replied to was not found': 'ไม่พบข้อความที่จะตอบกลับ',
   'could not save message': 'ส่งข้อความไม่สำเร็จ ลองใหม่อีกครั้ง',
   'message changed meanwhile, try again': 'ข้อความนี้เพิ่งถูกเปลี่ยน ลองใหม่อีกครั้ง',
   'you can only change your own messages': 'แก้หรือลบได้เฉพาะข้อความของคุณเอง',
@@ -290,8 +291,12 @@ class ApiClient {
   Future<Message> deleteMessage(String messageId) async =>
       Message.fromJson(await _delete('/api/messages/$messageId') as Map<String, dynamic>);
 
-  Future<Message> sendMessage(String conversationId, String text, String clientId) async {
-    final j = await _post('/api/conversations/$conversationId/messages', {'text': text, 'clientId': clientId});
+  Future<Message> sendMessage(String conversationId, String text, String clientId, {String? replyTo}) async {
+    final j = await _post('/api/conversations/$conversationId/messages', {
+      'text': text,
+      'clientId': clientId,
+      'replyTo': ?replyTo,
+    });
     return Message.fromJson(j as Map<String, dynamic>);
   }
 }

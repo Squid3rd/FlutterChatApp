@@ -112,8 +112,8 @@ These are chat-specific, so they live next to the chat screen rather than in `li
 | `RichMessage` | Message markup: ```` ```lang ```` fenced code, `` `inline` ``, `**bold**`, `~~strike~~`, links (tap = copy). Plain messages get `Typewriter` when they arrive. |
 | `CodeBlockView` | Language tag, `copy` → `✓ copied`, line numbers, heuristic syntax colours (`keyword` `string` `number` `func` `comment`). |
 | `ReactionBar` | GitHub-style chips; yours are outlined in `accent`; the count pops (`Motion.pop`) when it changes. |
-| `HoverActions` | Toolbar that fades in over a message on pointer devices: quick reactions, copy, edit, delete. |
-| `showMessageActions` | Long-press sheet for touch: all reactions + copy / history / edit / delete. |
+| `HoverActions` | Toolbar that fades in over a message on pointer devices: quick reactions, reply, copy, edit, delete. |
+| `showMessageActions` | Long-press sheet for touch: all reactions + reply / copy / history / edit / delete. |
 | `EditHistoryDialog` | `git log -p` view of a message: each edit is a line diff (`-` danger, `+` accent). |
 | `Composer` | Prompt line, `/` command completion (↑↓, Tab, Enter, Esc), edit mode (`✎`, `string` colour, Esc cancels). |
 

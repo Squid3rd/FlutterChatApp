@@ -26,6 +26,8 @@ class Composer extends StatefulWidget {
     this.editing,
     this.savingEdit = false,
     this.onCancelEdit,
+    this.replyingTo,
+    this.onCancelReply,
     this.onEscape,
   });
 
@@ -39,6 +41,10 @@ class Composer extends StatefulWidget {
   final Message? editing;
   final bool savingEdit;
   final VoidCallback? onCancelEdit;
+
+  /// Shows what the next message answers, if anything. Hidden while editing.
+  final Widget? replyingTo;
+  final VoidCallback? onCancelReply;
 
   /// Called for an Esc the composer has no use for. Returns whether it was used.
   final bool Function()? onEscape;
@@ -103,6 +109,10 @@ class _ComposerState extends State<Composer> {
       widget.onCancelEdit?.call();
       return KeyEventResult.handled;
     }
+    if (key == LogicalKeyboardKey.escape && widget.replyingTo != null) {
+      widget.onCancelReply?.call();
+      return KeyEventResult.handled;
+    }
     if (key == LogicalKeyboardKey.escape && (widget.onEscape?.call() ?? false)) return KeyEventResult.handled;
     if ((key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter) &&
         !HardwareKeyboard.instance.isShiftPressed) {
@@ -147,9 +157,28 @@ class _ComposerState extends State<Composer> {
                   AnimatedSize(
                     duration: dur,
                     alignment: Alignment.bottomCenter,
-                    child: widget.editing == null
-                        ? const SizedBox(width: double.infinity)
-                        : _EditBanner(original: widget.editing!.text, onCancel: widget.onCancelEdit),
+                    child: switch ((widget.editing, widget.replyingTo)) {
+                      (final editing?, _) => _Banner(
+                        label: '✎ editing ',
+                        color: c.string,
+                        cancelTooltip: 'ยกเลิกการแก้ไข',
+                        onCancel: widget.onCancelEdit,
+                        child: Text(
+                          previewText(editing.text),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: TypeScale.caption, color: c.comment),
+                        ),
+                      ),
+                      (null, final quote?) => _Banner(
+                        label: 'reply ',
+                        color: c.accent,
+                        cancelTooltip: 'ยกเลิกการตอบกลับ',
+                        onCancel: widget.onCancelReply,
+                        child: quote,
+                      ),
+                      _ => const SizedBox(width: double.infinity),
+                    },
                   ),
                   if (widget.editing == null)
                     Text.rich(
@@ -351,9 +380,18 @@ class _Suggestions extends StatelessWidget {
   }
 }
 
-class _EditBanner extends StatelessWidget {
-  const _EditBanner({required this.original, required this.onCancel});
-  final String original;
+/// Above the input: what is being edited or answered, with a way out.
+class _Banner extends StatelessWidget {
+  const _Banner({
+    required this.label,
+    required this.color,
+    required this.cancelTooltip,
+    required this.onCancel,
+    required this.child,
+  });
+  final String label, cancelTooltip;
+  final Color color;
+  final Widget child;
   final VoidCallback? onCancel;
 
   @override
@@ -364,19 +402,12 @@ class _EditBanner extends StatelessWidget {
       child: Row(
         children: [
           Text(
-            '✎ editing ',
-            style: TextStyle(fontSize: TypeScale.caption, color: c.string),
+            label,
+            style: TextStyle(fontSize: TypeScale.caption, color: color),
           ),
-          Expanded(
-            child: Text(
-              previewText(original),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: TypeScale.caption, color: c.comment),
-            ),
-          ),
+          Expanded(child: child),
           IconButton(
-            tooltip: 'ยกเลิกการแก้ไข',
+            tooltip: cancelTooltip,
             visualDensity: VisualDensity.compact,
             onPressed: onCancel,
             icon: Icon(Icons.close, size: 16, color: c.comment),

@@ -96,14 +96,59 @@ class ReactionBar extends StatelessWidget {
 /// The hover toolbar only exists on desktop platforms; long press works everywhere.
 String get messageActionsTip =>
     hasHardwareKeyboard && FocusManager.instance.highlightMode == FocusHighlightMode.traditional
-    ? 'ชี้เมาส์ที่ข้อความ เพื่อ react คัดลอก แก้ไข หรือลบ'
-    : 'กดค้างที่ข้อความ เพื่อ react คัดลอก แก้ไข หรือลบ';
+    ? 'ชี้เมาส์ที่ข้อความ เพื่อ react ตอบกลับ คัดลอก แก้ไข หรือลบ'
+    : 'กดค้างที่ข้อความ เพื่อ react ตอบกลับ คัดลอก แก้ไข หรือลบ';
+
+/// The message a reply answers, on one line.
+class QuoteLine extends StatelessWidget {
+  const QuoteLine({super.key, required this.quote, required this.handle, required this.color, this.active = false});
+  final Quote quote;
+  final String handle;
+  final Color color;
+  final bool active;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.dev;
+    return Text.rich(
+      TextSpan(
+        style: TextStyle(fontSize: TypeScale.small, color: active ? c.text : c.muted),
+        children: [
+          TextSpan(
+            text: '> ',
+            style: TextStyle(color: c.comment),
+          ),
+          TextSpan(
+            text: handle,
+            style: TextStyle(color: color, fontWeight: FontWeight.w700),
+          ),
+          quote.deleted
+              ? TextSpan(
+                  text: ' // message deleted',
+                  style: TextStyle(color: c.comment, fontStyle: FontStyle.italic),
+                )
+              : TextSpan(text: ' ${quotePreview(quote.text)}'),
+        ],
+      ),
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+    );
+  }
+}
 
 /// Actions a user can take on a message. Null callbacks are hidden.
 class MessageActions {
-  const MessageActions({required this.onReact, required this.onCopy, this.onEdit, this.onDelete, this.onHistory});
+  const MessageActions({
+    required this.onReact,
+    required this.onCopy,
+    this.onReply,
+    this.onEdit,
+    this.onDelete,
+    this.onHistory,
+  });
   final ValueChanged<String> onReact;
   final VoidCallback onCopy;
+  final VoidCallback? onReply;
   final VoidCallback? onEdit;
   final VoidCallback? onDelete;
   final VoidCallback? onHistory;
@@ -188,6 +233,7 @@ class _HoverActionsState extends State<HoverActions> {
                           color: c.line,
                           margin: const EdgeInsets.symmetric(horizontal: 2),
                         ),
+                        if (a.onReply != null) tool('reply', 'ตอบกลับ', a.onReply!, color: c.muted),
                         tool('copy', 'คัดลอก', a.onCopy, color: c.muted),
                         if (a.onEdit != null) tool('edit', 'แก้ไข', a.onEdit!, color: c.muted),
                         if (a.onDelete != null) tool('del', 'ลบ', a.onDelete!, color: c.danger),
@@ -265,6 +311,7 @@ Future<void> showMessageActions(BuildContext context, MessageActions a) {
                 ],
               ),
               const SizedBox(height: Space.md),
+              if (a.onReply != null) item('reply', a.onReply!),
               item('copy', a.onCopy),
               if (a.onHistory != null) item('view edit history', a.onHistory!),
               if (a.onEdit != null) item('edit', a.onEdit!),

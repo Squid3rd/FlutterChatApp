@@ -70,7 +70,7 @@ class _Api extends ApiClient {
   Object? sendError;
 
   @override
-  Future<Message> sendMessage(String conversationId, String text, String clientId) =>
+  Future<Message> sendMessage(String conversationId, String text, String clientId, {String? replyTo}) =>
       sendError != null ? Future.error(sendError!) : Completer<Message>().future;
 }
 
@@ -257,6 +257,64 @@ void main() {
       expect(mine.status, MessageStatus.sent);
       expect(store.messages('c1'), hasLength(3));
       expect(store.conversation('c1')!.lastMessage!.id, _id(3));
+    });
+
+    test('a quote follows edits and deletes of the original, also during a load', () async {
+      final reply = {
+        ..._json(2, sender: 'u1'),
+        'replyTo': {'id': _id(1), 'senderId': 'u2', 'text': 'text 1'},
+      };
+      Quote? quote() => store.messages('c1')!.last.replyTo;
+      void update(Map<String, dynamic> m) => store.socket.onEvent({'type': 'message.updated', 'message': m});
+
+      unawaited(store.loadMessages('c1'));
+      update(_json(1, text: 'edited'));
+      await answer(0, [Message.fromJson(_json(1)), Message.fromJson(reply)]);
+      expect(quote()!.text, 'edited');
+
+      update(_json(1, text: '', deleted: true));
+      expect((quote()!.deleted, quote()!.text), (true, ''));
+
+      update({..._json(2, sender: 'u1', text: ''), 'deleted': true});
+      expect(quote(), isNull);
+    });
+
+    test('late events do not bring deleted text back', () async {
+      Map<String, dynamic> reply({String quoted = 'secret'}) => {
+        ..._json(2, sender: 'u1'),
+        'replyTo': {'id': _id(1), 'senderId': 'u2', 'text': quoted},
+      };
+      void update(Map<String, dynamic> m) => event({'type': 'message.updated', 'message': m});
+      final gone = _json(1, text: '', deleted: true);
+
+      await loaded([Message.fromJson(_json(1, text: 'secret')), Message.fromJson(reply())]);
+      update(gone);
+      update(reply()); // a reaction to the reply, rendered before the delete
+      update(_json(1, text: 'secret'));
+      final [original, answering] = store.messages('c1')!;
+      expect((original.deleted, original.text), (true, ''));
+      expect((answering.replyTo!.deleted, answering.replyTo!.text), (true, ''));
+    });
+
+    test('an unsent reply learns from a reload that its original was deleted', () async {
+      await loaded([Message.fromJson(_json(1, text: 'secret'))]);
+      store.send('c1', 'answer', replyTo: store.messages('c1')!.single);
+      expect(store.messages('c1')!.last.replyTo!.text, 'secret');
+      await loaded([Message.fromJson(_json(1, text: '', deleted: true))]);
+      expect(store.messages('c1')!.last.replyTo!.deleted, isTrue);
+    });
+
+    test('loading older history twice at once waits for the same page', () async {
+      await loaded(_page(51, 100));
+      var done = 0;
+      store.loadOlder('c1').then((_) => done++);
+      store.loadOlder('c1').then((_) => done++);
+      expect(api.requests, hasLength(2));
+      await pumpEventQueue();
+      expect(done, 0);
+      await answer(1, _page(1, 50));
+      expect(done, 2);
+      expect(ids(), range(1, 100));
     });
 
     test('an older answer that comes last is ignored', () async {

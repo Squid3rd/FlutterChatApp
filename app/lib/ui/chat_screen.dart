@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:math';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -21,6 +24,9 @@ import 'group_screens.dart';
 import 'home_screen.dart' show handleOf;
 
 const _groupGap = Duration(minutes: 5);
+
+/// How much history a tap on a quote may load to reach the original.
+const _maxPagesToJump = 10;
 
 /// Below this log height (small phone with the keyboard up) a tip would push the messages out.
 const _minLogHeightForTip = 170.0;
@@ -54,6 +60,24 @@ class _ChatScreenState extends State<ChatScreen> {
 
   /// What was in the composer before [_editing] took it over.
   TextEditingValue _draft = TextEditingValue.empty;
+
+  /// What the next message answers, as it was when picked; see [_replyTarget].
+  Message? _replyingTo;
+
+  /// A reload may have replaced the object, so this takes the one that still gets updates.
+  Message? get _replyTarget {
+    final picked = _replyingTo;
+    if (picked == null) return null;
+    return _store.messages(_cid)?.where((m) => m.id == picked.id).firstOrNull ?? picked;
+  }
+
+  /// Finds the row of a message, to scroll to it.
+  final _rowKeys = Expando<GlobalKey>();
+  bool _jumping = false;
+
+  /// The message just jumped to, lit up for a moment.
+  Message? _lit;
+  Timer? _litTimer;
 
   /// The tip chosen for this visit; at most one per opened chat.
   String? _tip;
@@ -114,6 +138,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
   @override
   void dispose() {
+    _litTimer?.cancel();
     _store.removeListener(_onStoreChanged);
     if (_store.activeConversationId == _cid) _store.activeConversationId = null;
     _text.dispose();
@@ -180,7 +205,8 @@ class _ChatScreenState extends State<ChatScreen> {
   void _send(String text) {
     if (hasCodeFence(text)) _store.tips.markSeen(Tips.sendCode);
     HapticFeedback.lightImpact();
-    _store.send(_cid, text);
+    _store.send(_cid, text, replyTo: _replyTarget);
+    setState(() => _replyingTo = null);
     _text.clear();
     _focus.requestFocus();
     _toBottom();
@@ -200,6 +226,70 @@ class _ChatScreenState extends State<ChatScreen> {
       selection: TextSelection.collapsed(offset: m.text.length),
     );
     _focus.requestFocus();
+  }
+
+  Future<void> _startReply(Message m) async {
+    if (!await _confirmDiscardEdit() || !mounted) return;
+    if (_editing != null) _endEdit();
+    setState(() => _replyingTo = m);
+    _focus.requestFocus();
+  }
+
+  String _handleOfQuote(Quote q) =>
+      q.senderId == _store.me.id ? 'you' : handleOf(q.botName ?? _store.nameOf(q.senderId));
+
+  /// Scrolls up to the message with [id], loading older history on the way if needed.
+  Future<void> _jumpTo(String id) async {
+    if (_jumping) return;
+    _jumping = true;
+    try {
+      final target = await _findLoaded(id);
+      if (!mounted) return;
+      final row = target == null ? null : await _scrollUpTo(target);
+      if (!mounted) return;
+      if (row == null || !row.mounted) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(const SnackBar(content: Text('ไปที่ข้อความนั้นไม่ได้ อาจเก่าเกินไปหรือโหลดไม่สำเร็จ')));
+        return;
+      }
+      setState(() => _lit = target);
+      _litTimer?.cancel();
+      _litTimer = Timer(const Duration(milliseconds: 1400), () => setState(() => _lit = null));
+      await Scrollable.ensureVisible(
+        row,
+        alignment: 0.4,
+        duration: Motion.of(context, Motion.slow),
+        curve: Motion.enter,
+      );
+    } finally {
+      _jumping = false;
+    }
+  }
+
+  Future<Message?> _findLoaded(String id) async {
+    for (var page = 0; mounted; page++) {
+      final msgs = _store.messages(_cid) ?? const <Message>[];
+      final found = msgs.where((m) => m.id == id).firstOrNull;
+      if (found != null || page == _maxPagesToJump || !_store.hasMore(_cid)) return found;
+      await _store.loadOlder(_cid);
+      if (_store.messages(_cid)?.length == msgs.length) return null; // the load failed
+    }
+    return null;
+  }
+
+  /// Rows are only built near the viewport, so this moves up a screen per frame until the row exists.
+  Future<BuildContext?> _scrollUpTo(Message target) async {
+    await WidgetsBinding.instance.endOfFrame; // history just loaded has no extent before this
+    while (mounted && _scroll.hasClients) {
+      final row = _rowKeys[target]?.currentContext;
+      if (row != null) return row;
+      final pos = _scroll.position;
+      if (pos.pixels >= pos.maxScrollExtent) return null;
+      _scroll.jumpTo(min(pos.pixels + pos.viewportDimension * 0.8, pos.maxScrollExtent));
+      await WidgetsBinding.instance.endOfFrame;
+    }
+    return null;
   }
 
   /// True when no typed edit would be lost, or the user agrees to lose it.
@@ -319,6 +409,10 @@ class _ChatScreenState extends State<ChatScreen> {
         _usedMessageActions();
         _guard(_store.react(m, e));
       },
+      onReply: () {
+        _usedMessageActions();
+        _startReply(m);
+      },
       onCopy: () {
         _usedMessageActions();
         Clipboard.setData(ClipboardData(text: m.text));
@@ -396,6 +490,12 @@ class _ChatScreenState extends State<ChatScreen> {
         ),
       if (last != null) ...[
         PaletteEntry(
+          label: 'reply to last message',
+          detail: previewText(last.text),
+          kind: 'message',
+          onSelect: () => _actionsFor(last).onReply?.call(),
+        ),
+        PaletteEntry(
           label: 'copy last message',
           detail: previewText(last.text),
           kind: 'message',
@@ -426,6 +526,12 @@ class _ChatScreenState extends State<ChatScreen> {
           ),
     ];
   }
+
+  Widget _quoteLine(Quote q) => QuoteLine(
+    quote: q,
+    handle: _handleOfQuote(q),
+    color: q.senderId == _store.me.id ? context.dev.accent : context.handleColor(q.senderId),
+  );
 
   @override
   Widget build(BuildContext context) {
@@ -461,6 +567,7 @@ class _ChatScreenState extends State<ChatScreen> {
     if (!_away) _seenPeerCount = peerCount;
     final newBelow = peerCount - _seenPeerCount;
     final failed = store.messagesFailed(_cid);
+    final replying = _replyTarget;
 
     final log = Stack(
       children: [
@@ -491,6 +598,10 @@ class _ChatScreenState extends State<ChatScreen> {
                       onReact: (m, e) => _guard(store.react(m, e)),
                       onHistory: _showHistory,
                       nameOf: store.nameOf,
+                      handleOfQuote: _handleOfQuote,
+                      onOpenQuote: (q) => _jumpTo(q.id),
+                      rowKeyOf: (m) => _rowKeys[m] ??= GlobalKey(),
+                      lit: _lit,
                     ),
             ),
           ),
@@ -553,6 +664,8 @@ class _ChatScreenState extends State<ChatScreen> {
                   editing: _editing,
                   savingEdit: _savingEdit,
                   onCancelEdit: _cancelEdit,
+                  replyingTo: replying == null ? null : _quoteLine(Quote.of(replying)),
+                  onCancelReply: () => setState(() => _replyingTo = null),
                   onEscape: _dismissHint,
                 ),
               ],
@@ -865,6 +978,10 @@ class _MessageLog extends StatelessWidget {
     required this.onReact,
     required this.onHistory,
     required this.nameOf,
+    required this.handleOfQuote,
+    required this.onOpenQuote,
+    required this.rowKeyOf,
+    required this.lit,
   });
 
   final ScrollController controller;
@@ -883,6 +1000,12 @@ class _MessageLog extends StatelessWidget {
   final void Function(Message, String) onReact;
   final ValueChanged<Message> onHistory;
   final String Function(String) nameOf;
+  final String Function(Quote) handleOfQuote;
+  final ValueChanged<Quote> onOpenQuote;
+  final GlobalKey Function(Message) rowKeyOf;
+
+  /// The message to highlight, if any.
+  final Message? lit;
 
   @override
   Widget build(BuildContext context) {
@@ -945,6 +1068,29 @@ class _MessageLog extends StatelessWidget {
       onRetry: () => onRetry(m),
       onHistory: () => onHistory(m),
     );
+    if (m.replyTo case final quote? when !m.deleted) {
+      final handle = handleOfQuote(quote);
+      body = Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          DevPressable(
+            onTap: () => onOpenQuote(quote),
+            semanticLabel: 'ตอบกลับ $handle: ${quote.deleted ? 'ข้อความที่ถูกลบ' : quotePreview(quote.text)}',
+            builder: (context, s) => Padding(
+              padding: const EdgeInsets.symmetric(vertical: Space.xs),
+              child: QuoteLine(
+                quote: quote,
+                handle: handle,
+                color: quote.senderId == me.id ? c.accent : context.handleColor(quote.senderId),
+                active: s.active,
+              ),
+            ),
+          ),
+          body,
+        ],
+      );
+    }
     if (m.reactions.isNotEmpty && !m.deleted) {
       body = Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -975,6 +1121,12 @@ class _MessageLog extends StatelessWidget {
               showMessageActions(context, actions);
             }
           : null,
+      child: line,
+    );
+    line = AnimatedContainer(
+      key: rowKeyOf(m),
+      duration: Motion.of(context, Motion.slow),
+      color: identical(m, lit) ? c.accent.withValues(alpha: 0.18) : c.accent.withValues(alpha: 0),
       child: line,
     );
     if (interactive && hasHardwareKeyboard) line = HoverActions(actions: actions, child: line);

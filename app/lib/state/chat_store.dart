@@ -34,7 +34,7 @@ class ChatStore extends ChangeNotifier {
 
   /// Names of people who left a group, by user id.
   final Map<String, String> _formerNames = {};
-  final Set<String> _loadingOlder = {};
+  final Map<String, Future<void>> _loadingOlder = {};
 
   bool _conversationsLoaded = false;
   bool _conversationsFailed = false;
@@ -335,12 +335,31 @@ class ChatStore extends ChangeNotifier {
         if (m.status != MessageStatus.sent || (m.isSystem && changes.containsKey(m.id))) m,
     ];
     if (older.isEmpty) _hasMore[conversationId] = !wholeHistory;
+    _syncQuotes(conversationId, changes);
   }
 
   void _confirm(Message pending, Message stored) => pending
     ..id = stored.id
     ..createdAt = stored.createdAt
-    ..status = MessageStatus.sent;
+    ..status = MessageStatus.sent
+    ..replyTo = stored.replyTo ?? pending.replyTo;
+
+  /// Makes loaded replies show their originals as they are now: as loaded, or else as in [changes].
+  void _syncQuotes(String conversationId, Map<String, Message> changes) {
+    final list = _messages[conversationId] ?? const <Message>[];
+    final wanted = {for (final m in list) ?m.replyTo?.id};
+    if (wanted.isEmpty) return;
+    final originals = {
+      ...changes,
+      for (final m in list)
+        if (wanted.contains(m.id)) m.id: m,
+    };
+    for (final m in list) {
+      final quote = m.replyTo;
+      if (quote == null || quote.deleted) continue;
+      if (originals[quote.id] case final original?) m.replyTo = Quote.of(original);
+    }
+  }
 
   /// Keeps the [existing] object, because widgets and edits in progress refer to it.
   Message _newest(Message loaded, Message? existing, Map<String, Message> changes) {
@@ -367,34 +386,37 @@ class ChatStore extends ChangeNotifier {
 
   void _recordChange(Message m) {
     for (final changes in _inFlight[m.conversationId] ?? const <Map<String, Message>>[]) {
-      changes[m.id] = m;
+      if (m.deleted || !(changes[m.id]?.deleted ?? false)) changes[m.id] = m;
     }
   }
 
   Message? _oldestSent(String conversationId) =>
       _messages[conversationId]?.where((m) => m.status == MessageStatus.sent && !m.isSystem).firstOrNull;
 
-  Future<void> loadOlder(String conversationId) async {
+  /// Loads one page of older history. While a load is running, returns that one.
+  Future<void> loadOlder(String conversationId) =>
+      _loadingOlder[conversationId] ??= _loadOlder(conversationId).whenComplete(() {
+        _loadingOlder.remove(conversationId);
+      });
+
+  Future<void> _loadOlder(String conversationId) async {
     final oldest = _oldestSent(conversationId);
     if (oldest == null || !hasMore(conversationId)) return;
-    if (!_loadingOlder.add(conversationId)) return;
     final changes = _trackChanges(conversationId);
     List<Message>? older;
     try {
       older = await api.messages(conversationId, before: oldest.id, limit: _pageSize);
-    } on ApiException catch (_) {
-    } finally {
-      _loadingOlder.remove(conversationId);
-    }
+    } on ApiException catch (_) {}
     final kept = _untrack(conversationId, changes);
     // A reload may have dropped the history this page belongs to.
     if (older == null || !kept || _oldestSent(conversationId)?.id != oldest.id) return;
     _messages[conversationId] = [for (final m in older) _newest(m, null, changes), ..._messages[conversationId]!];
+    _syncQuotes(conversationId, changes);
     _hasMore[conversationId] = older.length >= _pageSize;
     _notify();
   }
 
-  void send(String conversationId, String text) {
+  void send(String conversationId, String text, {Message? replyTo}) {
     text = text.trim();
     if (text.isEmpty) return;
     final clientId = 'c${DateTime.now().microsecondsSinceEpoch}${Random().nextInt(1 << 20)}';
@@ -406,6 +428,7 @@ class ChatStore extends ChangeNotifier {
       text: text,
       createdAt: DateTime.now(),
       status: MessageStatus.sending,
+      replyTo: replyTo == null ? null : Quote.of(replyTo),
     );
     (_messages[conversationId] ??= []).add(msg);
     _touchConversation(conversationId, msg);
@@ -425,6 +448,7 @@ class ChatStore extends ChangeNotifier {
       'conversationId': msg.conversationId,
       'text': msg.text,
       'clientId': msg.clientId,
+      'replyTo': ?msg.replyTo?.id,
     });
     if (viaSocket) {
       // If no echo arrives in time, mark as failed so the user can retry.
@@ -437,7 +461,7 @@ class ChatStore extends ChangeNotifier {
       return;
     }
     api
-        .sendMessage(msg.conversationId, msg.text, msg.clientId!)
+        .sendMessage(msg.conversationId, msg.text, msg.clientId!, replyTo: msg.replyTo?.id)
         .then(
           (saved) => _applyIncoming(saved, msg.clientId),
           onError: (Object e) {
@@ -493,6 +517,7 @@ class ChatStore extends ChangeNotifier {
     final existing = _messages[updated.conversationId]?.where((x) => x.id == updated.id).firstOrNull;
     existing?.applyFrom(updated);
     _recordChange(existing ?? updated);
+    _syncQuotes(updated.conversationId, {updated.id: updated});
     final c = _conversations[updated.conversationId];
     if (c?.lastMessage?.id == updated.id) c!.lastMessage!.applyFrom(updated);
     _notify();
@@ -597,6 +622,8 @@ class ChatStore extends ChangeNotifier {
     } else if (sameId < 0) {
       list?.add(m);
     }
+    // The original may have changed after the server read it for this event.
+    if (m.replyTo != null) _syncQuotes(m.conversationId, const {});
     // Also when one load already brought it: the answer to another may have been read before it was stored.
     _recordChange(pending ?? (sameId < 0 ? m : list![sameId]));
     final mine = m.senderId == me.id;

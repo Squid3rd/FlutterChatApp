@@ -46,6 +46,31 @@ class MessageEdit {
   final DateTime at;
 }
 
+/// The message a reply answers, as it was last seen.
+class Quote {
+  Quote({required this.id, required this.senderId, required String text, this.botName, this.deleted = false})
+    : text = deleted ? '' : String.fromCharCodes(text.runes.take(_maxLength));
+
+  Quote.of(Message m) : this(id: m.id, senderId: m.senderId, botName: m.botName, text: m.text, deleted: m.deleted);
+
+  /// As much as the server sends; one line of it is shown.
+  static const _maxLength = 200;
+
+  final String id;
+  final String senderId;
+  final String? botName;
+  final String text;
+  final bool deleted;
+
+  factory Quote.fromJson(Map<String, dynamic> j) => Quote(
+    id: j['id'] as String,
+    senderId: j['senderId'] as String,
+    botName: j['botName'] as String?,
+    text: j['text'] as String? ?? '',
+    deleted: j['deleted'] as bool? ?? false,
+  );
+}
+
 class Message {
   Message({
     required this.id,
@@ -56,6 +81,7 @@ class Message {
     this.status = MessageStatus.sent,
     this.botName,
     this.clientId,
+    this.replyTo,
     List<Reaction>? reactions,
     List<MessageEdit>? edits,
     this.editedAt,
@@ -79,6 +105,9 @@ class Message {
 
   /// Our own id for a message we sent, known to the server too. It tells an unconfirmed message from a lost one.
   final String? clientId;
+
+  /// Null when this is not a reply, or was deleted.
+  Quote? replyTo;
   List<Reaction> reactions;
 
   /// Previous versions, oldest first.
@@ -90,11 +119,14 @@ class Message {
 
   /// Copies server-side mutable state (after a reaction, edit or delete).
   void applyFrom(Message o) {
+    if (deleted && !o.deleted) return; // an older state that arrived late: deleting is final
     text = o.text;
     reactions = o.reactions;
     edits = o.edits;
     editedAt = o.editedAt;
     deleted = o.deleted;
+    final quote = replyTo;
+    replyTo = o.deleted ? null : (quote != null && quote.deleted ? quote : o.replyTo ?? quote);
   }
 
   factory Message.fromJson(Map<String, dynamic> j) => Message(
@@ -105,6 +137,7 @@ class Message {
     createdAt: DateTime.parse(j['createdAt'] as String).toLocal(),
     botName: j['botName'] as String?,
     clientId: j['clientId'] as String?,
+    replyTo: j['replyTo'] == null ? null : Quote.fromJson(j['replyTo'] as Map<String, dynamic>),
     reactions: [
       for (final r in (j['reactions'] as List?) ?? const [])
         Reaction(r['emoji'] as String, [for (final id in r['userIds'] as List) id as String]),

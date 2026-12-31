@@ -7,6 +7,7 @@ import 'package:aurora_chat/services/api_client.dart';
 import 'package:aurora_chat/state/chat_store.dart';
 import 'package:aurora_chat/state/tips.dart';
 import 'package:aurora_chat/ui/chat/composer.dart';
+import 'package:aurora_chat/ui/chat/message_extras.dart';
 import 'package:aurora_chat/ui/chat_screen.dart';
 import 'package:aurora_chat/ui/group_screens.dart';
 import 'package:aurora_chat/ui/help_screen.dart';
@@ -69,6 +70,7 @@ class _FakeApi extends ApiClient {
   Map<String, List<User>> people = {'': []};
   Completer<Message>? pendingEdit;
   final reacted = <String>[];
+  final repliedTo = <String?>[];
 
   @override
   Future<Message> toggleReaction(String messageId, String emoji) async {
@@ -111,8 +113,10 @@ class _FakeApi extends ApiClient {
   Future<Message> editMessage(String messageId, String text) => (pendingEdit = Completer<Message>()).future;
 
   @override
-  Future<Message> sendMessage(String conversationId, String text, String clientId) async =>
-      Message.fromJson({..._message('sent', 'u1', text), 'clientId': clientId});
+  Future<Message> sendMessage(String conversationId, String text, String clientId, {String? replyTo}) async {
+    repliedTo.add(replyTo);
+    return Message.fromJson({..._message('sent${repliedTo.length}', 'u1', text), 'clientId': clientId});
+  }
 }
 
 void main() {
@@ -553,6 +557,92 @@ void main() {
       expect(wrapAsCode('a\nb', 1), (text: '```\na\nb\n```', cursor: 5));
       expect(wrapAsCode('a\nb', -1).cursor, 7);
       expect((parseBlocks(wrapAsCode('  a\nb', 0).text).single as CodeBlock).code, '  a\nb');
+    });
+  });
+
+  group('replies', () {
+    Map<String, dynamic> answering(String id, String text, Map<String, dynamic> original) => {
+      ..._message(id, 'u1', text),
+      'replyTo': {'id': original['id'], 'senderId': original['senderId'], 'text': original['text']},
+    };
+    Finder quoteOf(String s) => find.descendant(of: find.byType(QuoteLine), matching: text(s));
+
+    testWidgets('reply from the long-press menu sends the original with the message', (tester) async {
+      await open(tester, chat);
+      await tester.longPress(find.text('hi there'));
+      await settle(tester);
+      await tester.tap(find.text('reply'));
+      await settle(tester);
+      expect(quoteOf('bob hi there'), findsOneWidget);
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await settle(tester);
+      expect(find.byType(QuoteLine), findsNothing);
+
+      await tester.longPress(find.text('hi there'));
+      await settle(tester);
+      await tester.tap(find.text('reply'));
+      await settle(tester);
+      await type(tester, 'hello back');
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await settle(tester);
+      expect(api.repliedTo, ['m1']);
+      expect(store.messages('chat01')!.last.replyTo?.id, 'm1');
+      expect(find.byType(QuoteLine), findsOneWidget, reason: 'in the log, no longer in the composer');
+
+      await type(tester, 'something else');
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await settle(tester);
+      expect(api.repliedTo, ['m1', null]);
+      await close(tester);
+    });
+
+    testWidgets('editing hides the reply and gives it back', (tester) async {
+      await open(tester, chat);
+      Future<void> pick(String message, String action) async {
+        await tester.longPress(find.text(message).first);
+        await settle(tester);
+        await tester.tap(find.text(action));
+        await settle(tester);
+      }
+
+      await pick('hi there', 'reply');
+      await type(tester, 'draft');
+      await pick('mine', 'edit');
+      expect(find.byType(QuoteLine), findsNothing);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await settle(tester);
+      expect(find.byType(QuoteLine), findsOneWidget);
+      expect(composer(tester).text, 'draft');
+      await close(tester);
+    });
+
+    testWidgets('tapping a quote goes to the original far up the log', (tester) async {
+      final api = _FakeApi();
+      final first = _message('m000', 'u2', 'the original');
+      api.log = [
+        first,
+        for (var i = 1; i < 45; i++) _message('m${'$i'.padLeft(3, '0')}', 'u2', 'line $i\nmore'),
+        answering('m900', 'the answer', first),
+      ];
+      await open(tester, chat, withApi: api);
+      expect(find.text('the original'), findsNothing);
+      await tester.tap(find.byType(QuoteLine));
+      await settle(tester);
+      await settle(tester);
+      expect(find.text('the original').hitTestable(), findsOneWidget);
+      await tester.pump(const Duration(seconds: 2));
+      await close(tester);
+    });
+
+    testWidgets('a quote whose original is gone says so instead of scrolling forever', (tester) async {
+      final api = _FakeApi();
+      api.log = [answering('m900', 'the answer', _message('m000', 'u2', 'lost'))];
+      await open(tester, chat, withApi: api);
+      await tester.tap(find.byType(QuoteLine));
+      await settle(tester);
+      expect(text('ไปที่ข้อความนั้นไม่ได้'), findsOneWidget);
+      await close(tester);
     });
   });
 

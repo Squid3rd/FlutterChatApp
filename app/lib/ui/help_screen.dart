@@ -25,7 +25,7 @@ class _HelpScreenState extends State<HelpScreen> {
     ('Enter', 'ส่งข้อความ'),
     ('Shift+Enter', 'ขึ้นบรรทัดใหม่'),
     ('Ctrl+S', 'บันทึกโปรไฟล์'),
-    ('Esc', 'ปิดรายการคำสั่ง ยกเลิกการแก้ไข หรือปิดคำแนะนำ'),
+    ('Esc', 'ปิดรายการคำสั่ง ยกเลิกการแก้ไขหรือการตอบกลับ หรือปิดคำแนะนำ'),
   ];
 
   bool _tipsReset = false;
@@ -73,6 +73,7 @@ class _HelpScreenState extends State<HelpScreen> {
       children: [
         ...section('messages', [
           line('$messageActionsTip แก้ไขและลบได้เฉพาะข้อความของคุณเอง'),
+          line('แตะข้อความที่ถูกอ้างถึงเหนือคำตอบ = ไปที่ข้อความนั้น'),
           line('แตะลิงก์ในข้อความ = คัดลอกลิงก์'),
           line('แตะ (edited) = ดูประวัติการแก้ไข'),
         ]),

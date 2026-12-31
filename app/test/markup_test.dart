@@ -5,6 +5,11 @@ import 'package:aurora_chat/chat/markup.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('quotePreview closes a code block that was cut', () {
+    expect(quotePreview('see\n```go\nfunc main() {'), 'see [go code]');
+    expect(quotePreview('plain\ntext'), 'plain text');
+  });
+
   group('parseBlocks', () {
     test('splits text and fenced code', () {
       final b = parseBlocks('look:\n```go\nfmt.Println("hi")\n```\nnice');

@@ -102,6 +102,9 @@ String previewText(String text) {
   return s;
 }
 
+/// [previewText] for a quote, whose text may be cut in the middle of a code block.
+String quotePreview(String text) => previewText('```'.allMatches(text).length.isOdd ? '$text\n```' : text);
+
 // ---------- syntax highlighting ----------
 
 enum TokenKind { plain, keyword, string, number, comment, func, type }
